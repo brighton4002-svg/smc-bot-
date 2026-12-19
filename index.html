@@ -3,13 +3,18 @@
 <title>SMC Bot</title>
 <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#0f172a;color:#e2e8f0;font:14px system-ui}
-header{display:flex;justify-content:space-between;padding:10px 14px;border-bottom:1px solid #1e293b}
-h1{font-size:15px;margin:0}.badge{background:#f59e0b22;color:#f59e0b;padding:3px 8px;border-radius:4px;font-size:11px}
-.bar{display:flex;gap:8px;padding:10px 14px;flex-wrap:wrap}
-select,button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:8px 10px}
+*{box-sizing:border-box}body{margin:0;background:#0f172a;color:#e2e8f0;font:14px system-ui;-webkit-text-size-adjust:100%}
+header{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border-bottom:1px solid #1e293b}
+h1{font-size:15px;margin:0}
+.badge{background:#f59e0b22;color:#f59e0b;padding:3px 8px;border-radius:4px;font-size:11px;font-weight:600}
+.badge.open{background:#10b98122;color:#10b981}.badge.closed{background:#ef444422;color:#ef4444}
+.bar{display:flex;gap:8px;padding:10px 14px;flex-wrap:wrap;align-items:center}
+select,button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:8px 10px;font-size:13px}
 button.primary{background:#10b981;border-color:#10b981;color:#fff;font-weight:600}
-#chart{height:55vh;min-height:300px}
+button.long{background:#10b981;border-color:#10b981;color:#fff;font-weight:700;flex:1;padding:10px}
+button.short{background:#ef4444;border-color:#ef4444;color:#fff;font-weight:700;flex:1;padding:10px}
+button.close{background:#334155;border-color:#64748b;color:#fff;padding:4px 8px;font-size:11px}
+#chart{height:50vh;min-height:280px}
 .panel{padding:12px 14px;border-top:1px solid #1e293b}
 .panel h2{font-size:11px;text-transform:uppercase;color:#94a3b8;margin:0 0 8px}
 .sig{border:1px solid #334155;border-radius:8px;padding:10px;background:#1e293b55}
@@ -17,29 +22,48 @@ button.primary{background:#10b981;border-color:#10b981;color:#fff;font-weight:60
 .row{display:flex;justify-content:space-between;font-size:13px;padding:4px 0}
 .tf{color:#94a3b8;text-transform:uppercase;font-size:11px}
 .bull{color:#10b981}.bear{color:#ef4444}.neu{color:#64748b}
+.tradebtns{display:flex;gap:8px;margin-top:10px}
+#msg{font-size:12px;color:#fbbf24;padding:4px 0}
 table{width:100%;border-collapse:collapse;font-size:12px}
 th,td{text-align:left;padding:6px 4px;border-bottom:1px solid #1e293b}
-th{color:#64748b;font-weight:500;font-size:11px}.pos{color:#10b981}.neg{color:#ef4444}
+th{color:#64748b;font-weight:500;font-size:11px}
+.pos{color:#10b981}.neg{color:#ef4444}
+.muted{color:#64748b;font-size:11px}
 </style></head><body>
-<header><h1>SMC Bot <span style="color:#64748b;font-size:11px">Thissdax-style</span></h1><span class="badge">PAPER</span></header>
+<header>
+  <div><h1>SMC Bot <span class="muted">Thissdax-style</span></h1></div>
+  <div style="display:flex;gap:6px;align-items:center">
+    <span id="mstatus" class="badge">...</span>
+    <span class="badge">PAPER</span>
+  </div>
+</header>
 <div class="bar">
-<select id="sym"></select>
-<select id="tf"><option>5m</option><option>15m</option><option selected>1h</option><option>4h</option><option>1d</option></select>
-<button class="primary" onclick="refresh()">Refresh</button>
-<span id="equity" style="margin-left:auto;color:#94a3b8;font-size:12px"></span>
+  <select id="sym"></select>
+  <select id="tf"><option>5m</option><option>15m</option><option selected>1h</option><option>4h</option><option>1d</option></select>
+  <button id="refreshBtn" class="primary" onclick="manualRefresh()">Refresh</button>
+  <span id="equity" style="margin-left:auto;color:#94a3b8;font-size:12px"></span>
 </div>
+<div class="muted" style="padding:0 14px 6px" id="lastcandle"></div>
 <div id="chart"></div>
-<div class="panel"><h2>Signal</h2><div id="signal"></div></div>
+<div class="panel">
+  <h2>Signal <span class="muted">(threshold ≥4/6)</span></h2>
+  <div id="signal"></div>
+  <div class="tradebtns">
+    <button class="long" onclick="manualTrade('long')">Open LONG</button>
+    <button class="short" onclick="manualTrade('short')">Open SHORT</button>
+  </div>
+  <div id="msg"></div>
+</div>
 <div class="panel"><h2>Positions</h2><div id="positions"></div></div>
 <div class="panel"><h2>Recent signals</h2><div id="logs"></div></div>
 <script>
-let chart,series,symbol="XAUUSD",tf="1h",zones=[];
+let chart,series,symbol="XAUUSD",tf="1h",zones=[],chartFit=false,loading=false;
 fetch('/api/config').then(r=>r.json()).then(c=>{
   const s=document.getElementById('sym');
   c.symbols.forEach(x=>{const o=document.createElement('option');o.value=o.textContent=x;s.appendChild(o)});
-  s.onchange=e=>{symbol=e.target.value;refresh()};
-  document.getElementById('tf').onchange=e=>{tf=e.target.value;refresh()};
-  initChart();refresh();
+  s.onchange=e=>{symbol=e.target.value;chartFit=false;refresh(true)};
+  document.getElementById('tf').onchange=e=>{tf=e.target.value;chartFit=false;refresh(true)};
+  initChart();refresh(true);
 });
 function initChart(){
   const el=document.getElementById('chart');
@@ -54,15 +78,26 @@ function initChart(){
     wickUpColor:'#10b981',wickDownColor:'#ef4444'});
   window.addEventListener('resize',()=>chart.applyOptions({width:el.clientWidth,height:el.clientHeight}));
 }
-async function refresh(){
+function manualRefresh(){refresh(true)}
+async function refresh(force=false){
+  if(loading)return;
+  loading=true;
+  const btn=document.getElementById('refreshBtn');
+  if(btn){btn.disabled=true;btn.textContent=force?'Refreshing...':'...';}
   try{
+    const q=force?'?force=1&t='+Date.now():'?t='+Date.now();
     const [ohlc,analysis,pos]=await Promise.all([
-      fetch('/api/ohlc/'+symbol+'/'+tf).then(r=>r.json()),
-      fetch('/api/analysis/'+symbol).then(r=>r.json()),
-      fetch('/api/positions').then(r=>r.json())]);
-    if(ohlc.time.length){
+      fetch('/api/ohlc/'+symbol+'/'+tf+q).then(r=>r.json()),
+      fetch('/api/analysis/'+symbol+q).then(r=>r.json()),
+      fetch('/api/positions?t='+Date.now()).then(r=>r.json())
+    ]);
+    if(ohlc.time&&ohlc.time.length){
       series.setData(ohlc.time.map((t,i)=>({time:t,open:ohlc.open[i],high:ohlc.high[i],low:ohlc.low[i],close:ohlc.close[i]})));
+      if(force||!chartFit){chart.timeScale().fitContent();chartFit=true;}
     }
+    const ms=document.getElementById('mstatus');
+    if(ms){ms.textContent=ohlc.market_open?'MARKET OPEN':'CLOSED (WEEKEND)';ms.className='badge '+(ohlc.market_open?'open':'closed');}
+    document.getElementById('lastcandle').textContent=ohlc.last_time?('Last candle: '+ohlc.last_time):'';
     zones.forEach(z=>series.removePriceLine(z));zones=[];
     const z=(analysis.context[tf]||analysis.context['1h']).zones;
     if(z.high&&z.low){
@@ -71,24 +106,55 @@ async function refresh(){
     }
     const s=analysis.signal;
     document.getElementById('signal').innerHTML='<div class="sig '+(s.tradeable?'yes':'')+'">'+
-      '<div class="row"><b>'+analysis.symbol+'</b><span>'+s.score+'/6</span></div>'+
-      '<div style="color:#94a3b8;font-size:12px">'+(s.tradeable?'✅ Tradeable':'⏳ No trade')+'</div>'+
-      s.reasons.map(r=>'<div style="font-size:12px">• '+r+'</div>').join('')+'</div>'+
+      '<div class="row"><b>'+analysis.symbol+'</b><span style="font-weight:700">'+s.score+'/6</span></div>'+
+      '<div style="color:#94a3b8;font-size:12px">'+(s.tradeable?'✅ Tradeable (≥4/6)':'⏳ No trade')+'</div>'+
+      s.reasons.map(r=>'<div style="font-size:12px;color:#cbd5e1">• '+r+'</div>').join('')+'</div>'+
       Object.entries(analysis.context).map(([t,c])=>{
         const cl=c.trend==='bullish'?'bull':c.trend==='bearish'?'bear':'neu';
         return '<div class="row"><span class="tf">'+t+'</span><span class="'+cl+'">'+c.trend+'</span></div>';
       }).join('');
     document.getElementById('equity').textContent='Equity: $'+Number(pos.equity).toFixed(2);
-    const rows=[...pos.positions,...(pos.closed||[]).slice(-8).reverse()];
-    document.getElementById('positions').innerHTML=rows.length?
-      '<table><tr><th>Sym</th><th>Side</th><th>Lot</th><th>Entry</th><th>PnL</th></tr>'+
-      rows.map(x=>'<tr><td>'+x.symbol+'</td><td class="'+(x.side==='long'?'pos':'neg')+'">'+x.side+'</td><td>'+x.lot+'</td><td>'+Number(x.entry).toFixed(3)+'</td><td class="'+(x.pnl>0?'pos':x.pnl<0?'neg':'')+'">'+(x.pnl!=null?x.pnl.toFixed(2):'open')+'</td></tr>').join('')+'</table>'
-      :'<div style="color:#64748b;font-size:12px">No positions</div>';
+    const openRows=pos.positions||[];
+    const closedRows=(pos.closed||[]).slice(-8).reverse();
+    let html='';
+    if(openRows.length||closedRows.length){
+      html='<table><tr><th>Sym</th><th>Side</th><th>Lot</th><th>Entry</th><th>PnL</th><th></th></tr>';
+      openRows.forEach(x=>{
+        html+='<tr><td>'+x.symbol+'</td><td class="'+(x.side==='long'?'pos':'neg')+'">'+x.side+'</td><td>'+x.lot+'</td><td>'+Number(x.entry).toFixed(2)+'</td><td>open</td><td><button class="close" onclick="closePos(\''+x.id+'\')">Close</button></td></tr>';
+      });
+      closedRows.forEach(x=>{
+        html+='<tr><td>'+x.symbol+'</td><td class="'+(x.side==='long'?'pos':'neg')+'">'+x.side+'</td><td>'+x.lot+'</td><td>'+Number(x.entry).toFixed(2)+'</td><td class="'+(x.pnl>0?'pos':'neg')+'">'+(x.pnl!=null?Number(x.pnl).toFixed(2):'')+'</td><td></td></tr>';
+      });
+      html+='</table>';
+    } else { html='<div class="muted">No positions</div>'; }
+    document.getElementById('positions').innerHTML=html;
     const sigs=(pos.signals||[]).slice(-6).reverse();
     document.getElementById('logs').innerHTML=sigs.length?
-      sigs.map(x=>'<div class="row"><span>'+x.symbol+' '+x.side+'</span><span style="color:#64748b">'+new Date(x.time).toLocaleTimeString()+'</span></div>').join('')
-      :'<div style="color:#64748b;font-size:12px">No signals yet</div>';
-  }catch(e){console.error(e)}
+      sigs.map(x=>'<div class="row"><span>'+x.symbol+' '+x.side+'</span><span class="muted">'+new Date(x.time).toLocaleTimeString()+'</span></div>').join('')
+      :'<div class="muted">No signals yet</div>';
+  }catch(e){console.error(e);}
+  finally{loading=false;if(btn){btn.disabled=false;btn.textContent='Refresh';}}
 }
-setInterval(refresh,20000);
+async function manualTrade(side){
+  const msg=document.getElementById('msg');
+  msg.textContent='Opening '+side.toUpperCase()+' '+symbol+'...';
+  try{
+    const r=await fetch('/api/orders',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({symbol:symbol,side:side,lot:0.1,reason:'manual button'})});
+    const j=await r.json();
+    msg.textContent=j.id?('Opened '+side.toUpperCase()+' '+symbol+' @ '+Number(j.entry).toFixed(2)):(j.error||'Failed');
+    await refresh(true);
+  }catch(e){msg.textContent='Error: '+e;}
+}
+async function closePos(id){
+  const msg=document.getElementById('msg');
+  msg.textContent='Closing #'+id+'...';
+  try{
+    const r=await fetch('/api/close/'+id,{method:'POST'});
+    const j=await r.json();
+    msg.textContent=j.ok?('Closed #'+id+' | PnL: $'+Number(j.pnl).toFixed(2)):'Close failed';
+    await refresh(true);
+  }catch(e){msg.textContent='Error: '+e;}
+}
+setInterval(()=>refresh(false),20000);
 </script></body></html>
