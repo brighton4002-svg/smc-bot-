@@ -1,0 +1,94 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SMC Bot</title>
+<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0f172a;color:#e2e8f0;font:14px system-ui}
+header{display:flex;justify-content:space-between;padding:10px 14px;border-bottom:1px solid #1e293b}
+h1{font-size:15px;margin:0}.badge{background:#f59e0b22;color:#f59e0b;padding:3px 8px;border-radius:4px;font-size:11px}
+.bar{display:flex;gap:8px;padding:10px 14px;flex-wrap:wrap}
+select,button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:8px 10px}
+button.primary{background:#10b981;border-color:#10b981;color:#fff;font-weight:600}
+#chart{height:55vh;min-height:300px}
+.panel{padding:12px 14px;border-top:1px solid #1e293b}
+.panel h2{font-size:11px;text-transform:uppercase;color:#94a3b8;margin:0 0 8px}
+.sig{border:1px solid #334155;border-radius:8px;padding:10px;background:#1e293b55}
+.sig.yes{border-color:#10b98155;background:#10b98111}
+.row{display:flex;justify-content:space-between;font-size:13px;padding:4px 0}
+.tf{color:#94a3b8;text-transform:uppercase;font-size:11px}
+.bull{color:#10b981}.bear{color:#ef4444}.neu{color:#64748b}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:6px 4px;border-bottom:1px solid #1e293b}
+th{color:#64748b;font-weight:500;font-size:11px}.pos{color:#10b981}.neg{color:#ef4444}
+</style></head><body>
+<header><h1>SMC Bot <span style="color:#64748b;font-size:11px">Thissdax-style</span></h1><span class="badge">PAPER</span></header>
+<div class="bar">
+<select id="sym"></select>
+<select id="tf"><option>5m</option><option>15m</option><option selected>1h</option><option>4h</option><option>1d</option></select>
+<button class="primary" onclick="refresh()">Refresh</button>
+<span id="equity" style="margin-left:auto;color:#94a3b8;font-size:12px"></span>
+</div>
+<div id="chart"></div>
+<div class="panel"><h2>Signal</h2><div id="signal"></div></div>
+<div class="panel"><h2>Positions</h2><div id="positions"></div></div>
+<div class="panel"><h2>Recent signals</h2><div id="logs"></div></div>
+<script>
+let chart,series,symbol="XAUUSD",tf="1h",zones=[];
+fetch('/api/config').then(r=>r.json()).then(c=>{
+  const s=document.getElementById('sym');
+  c.symbols.forEach(x=>{const o=document.createElement('option');o.value=o.textContent=x;s.appendChild(o)});
+  s.onchange=e=>{symbol=e.target.value;refresh()};
+  document.getElementById('tf').onchange=e=>{tf=e.target.value;refresh()};
+  initChart();refresh();
+});
+function initChart(){
+  const el=document.getElementById('chart');
+  chart=LightweightCharts.createChart(el,{
+    layout:{background:{color:'#0f172a'},textColor:'#94a3b8'},
+    grid:{vertLines:{color:'#1e293b'},horzLines:{color:'#1e293b'}},
+    timeScale:{borderColor:'#334155',timeVisible:true,secondsVisible:false},
+    rightPriceScale:{borderColor:'#334155'},
+    width:el.clientWidth,height:el.clientHeight});
+  series=chart.addCandlestickSeries({upColor:'#10b981',downColor:'#ef4444',
+    borderUpColor:'#10b981',borderDownColor:'#ef4444',
+    wickUpColor:'#10b981',wickDownColor:'#ef4444'});
+  window.addEventListener('resize',()=>chart.applyOptions({width:el.clientWidth,height:el.clientHeight}));
+}
+async function refresh(){
+  try{
+    const [ohlc,analysis,pos]=await Promise.all([
+      fetch('/api/ohlc/'+symbol+'/'+tf).then(r=>r.json()),
+      fetch('/api/analysis/'+symbol).then(r=>r.json()),
+      fetch('/api/positions').then(r=>r.json())]);
+    if(ohlc.time.length){
+      series.setData(ohlc.time.map((t,i)=>({time:t,open:ohlc.open[i],high:ohlc.high[i],low:ohlc.low[i],close:ohlc.close[i]})));
+    }
+    zones.forEach(z=>series.removePriceLine(z));zones=[];
+    const z=(analysis.context[tf]||analysis.context['1h']).zones;
+    if(z.high&&z.low){
+      zones.push(series.createPriceLine({price:z.high,color:'#ef4444',lineWidth:1,lineStyle:2,axisLabelVisible:true}));
+      zones.push(series.createPriceLine({price:z.low,color:'#10b981',lineWidth:1,lineStyle:2,axisLabelVisible:true}));
+    }
+    const s=analysis.signal;
+    document.getElementById('signal').innerHTML='<div class="sig '+(s.tradeable?'yes':'')+'">'+
+      '<div class="row"><b>'+analysis.symbol+'</b><span>'+s.score+'/6</span></div>'+
+      '<div style="color:#94a3b8;font-size:12px">'+(s.tradeable?'✅ Tradeable':'⏳ No trade')+'</div>'+
+      s.reasons.map(r=>'<div style="font-size:12px">• '+r+'</div>').join('')+'</div>'+
+      Object.entries(analysis.context).map(([t,c])=>{
+        const cl=c.trend==='bullish'?'bull':c.trend==='bearish'?'bear':'neu';
+        return '<div class="row"><span class="tf">'+t+'</span><span class="'+cl+'">'+c.trend+'</span></div>';
+      }).join('');
+    document.getElementById('equity').textContent='Equity: $'+Number(pos.equity).toFixed(2);
+    const rows=[...pos.positions,...(pos.closed||[]).slice(-8).reverse()];
+    document.getElementById('positions').innerHTML=rows.length?
+      '<table><tr><th>Sym</th><th>Side</th><th>Lot</th><th>Entry</th><th>PnL</th></tr>'+
+      rows.map(x=>'<tr><td>'+x.symbol+'</td><td class="'+(x.side==='long'?'pos':'neg')+'">'+x.side+'</td><td>'+x.lot+'</td><td>'+Number(x.entry).toFixed(3)+'</td><td class="'+(x.pnl>0?'pos':x.pnl<0?'neg':'')+'">'+(x.pnl!=null?x.pnl.toFixed(2):'open')+'</td></tr>').join('')+'</table>'
+      :'<div style="color:#64748b;font-size:12px">No positions</div>';
+    const sigs=(pos.signals||[]).slice(-6).reverse();
+    document.getElementById('logs').innerHTML=sigs.length?
+      sigs.map(x=>'<div class="row"><span>'+x.symbol+' '+x.side+'</span><span style="color:#64748b">'+new Date(x.time).toLocaleTimeString()+'</span></div>').join('')
+      :'<div style="color:#64748b;font-size:12px">No signals yet</div>';
+  }catch(e){console.error(e)}
+}
+setInterval(refresh,20000);
+</script></body></html>
