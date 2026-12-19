@@ -8,32 +8,37 @@ header{display:flex;justify-content:space-between;align-items:center;padding:10p
 h1{font-size:15px;margin:0}
 .badge{background:#f59e0b22;color:#f59e0b;padding:3px 8px;border-radius:4px;font-size:11px;font-weight:600}
 .badge.open{background:#10b98122;color:#10b981}.badge.closed{background:#ef444422;color:#ef4444}
+.badge.halt{background:#ef444433;color:#f87171}
 .bar{display:flex;gap:8px;padding:10px 14px;flex-wrap:wrap;align-items:center}
-select,button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:8px 10px;font-size:13px}
+select,button,input{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:8px 10px;font-size:13px}
 button.primary{background:#10b981;border-color:#10b981;color:#fff;font-weight:600}
 button.long{background:#10b981;border-color:#10b981;color:#fff;font-weight:700;flex:1;padding:10px}
 button.short{background:#ef4444;border-color:#ef4444;color:#fff;font-weight:700;flex:1;padding:10px}
 button.close{background:#334155;border-color:#64748b;color:#fff;padding:4px 8px;font-size:11px}
-#chart{height:50vh;min-height:280px}
+button.small{background:#334155;border-color:#475569;padding:6px 10px;font-size:12px}
+#chart{height:42vh;min-height:250px}
 .panel{padding:12px 14px;border-top:1px solid #1e293b}
 .panel h2{font-size:11px;text-transform:uppercase;color:#94a3b8;margin:0 0 8px}
 .sig{border:1px solid #334155;border-radius:8px;padding:10px;background:#1e293b55}
 .sig.yes{border-color:#10b98155;background:#10b98111}
-.row{display:flex;justify-content:space-between;font-size:13px;padding:4px 0}
+.row{display:flex;justify-content:space-between;font-size:13px;padding:4px 0;gap:8px}
 .tf{color:#94a3b8;text-transform:uppercase;font-size:11px}
 .bull{color:#10b981}.bear{color:#ef4444}.neu{color:#64748b}
 .tradebtns{display:flex;gap:8px;margin-top:10px}
 #msg{font-size:12px;color:#fbbf24;padding:4px 0}
-table{width:100%;border-collapse:collapse;font-size:12px}
-th,td{text-align:left;padding:6px 4px;border-bottom:1px solid #1e293b}
-th{color:#64748b;font-weight:500;font-size:11px}
+table{width:100%;border-collapse:collapse;font-size:11px}
+th,td{text-align:left;padding:5px 3px;border-bottom:1px solid #1e293b}
+th{color:#64748b;font-weight:500;font-size:10px}
 .pos{color:#10b981}.neg{color:#ef4444}
 .muted{color:#64748b;font-size:11px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.planbox{background:#0b1220;border:1px solid #334155;border-radius:8px;padding:8px;margin-top:8px}
 </style></head><body>
 <header>
   <div><h1>SMC Bot <span class="muted">Thissdax-style</span></h1></div>
   <div style="display:flex;gap:6px;align-items:center">
     <span id="mstatus" class="badge">...</span>
+    <span id="rstatus" class="badge">RISK OK</span>
     <span class="badge">PAPER</span>
   </div>
 </header>
@@ -44,23 +49,55 @@ th{color:#64748b;font-weight:500;font-size:11px}
   <span id="equity" style="margin-left:auto;color:#94a3b8;font-size:12px"></span>
 </div>
 <div class="muted" style="padding:0 14px 6px" id="lastcandle"></div>
+
+<div class="panel" style="border-top:1px solid #1e293b">
+  <h2>Account Funding & Risk Management</h2>
+  <div class="grid2">
+    <label class="muted">Funded Balance ($)
+      <input id="fundInput" type="number" step="100" style="width:100%;margin-top:3px" placeholder="1000">
+    </label>
+    <label class="muted">Risk per Trade (%)
+      <input id="riskInput" type="number" step="0.1" style="width:100%;margin-top:3px" placeholder="1">
+    </label>
+    <label class="muted">Max Daily Loss (%)
+      <input id="dailyLossInput" type="number" step="0.5" style="width:100%;margin-top:3px" placeholder="3">
+    </label>
+    <label class="muted">Max Open Trades
+      <input id="maxPosInput" type="number" step="1" style="width:100%;margin-top:3px" placeholder="3">
+    </label>
+  </div>
+  <div style="margin-top:8px;display:flex;gap:6px">
+    <button class="small" onclick="saveRisk(false)">Save Risk Settings</button>
+    <button class="small" onclick="saveRisk(true)">Reset / Fund Account</button>
+  </div>
+  <div id="riskSummary" class="muted" style="margin-top:6px"></div>
+</div>
+
 <div id="chart"></div>
+
 <div class="panel">
-  <h2>Signal <span class="muted">(threshold ≥4/6)</span></h2>
+  <h2>Market Prediction & Signal</h2>
   <div id="signal"></div>
+  <div class="planbox" id="planbox"></div>
   <div class="tradebtns">
     <button class="long" onclick="manualTrade('long')">Open LONG</button>
     <button class="short" onclick="manualTrade('short')">Open SHORT</button>
   </div>
   <div id="msg"></div>
 </div>
+
 <div class="panel"><h2>Positions</h2><div id="positions"></div></div>
 <div class="panel"><h2>Recent signals</h2><div id="logs"></div></div>
+
 <script>
-let chart,series,symbol="XAUUSD",tf="1h",zones=[],chartFit=false,loading=false;
+let chart,series,symbol="XAUUSD",tf="1h",zones=[],chartFit=false,loading=false,lastAnalysis=null;
 fetch('/api/config').then(r=>r.json()).then(c=>{
   const s=document.getElementById('sym');
   c.symbols.forEach(x=>{const o=document.createElement('option');o.value=o.textContent=x;s.appendChild(o)});
+  document.getElementById('fundInput').value=c.state.funded_amount;
+  document.getElementById('riskInput').value=c.state.risk_pct;
+  document.getElementById('dailyLossInput').value=c.state.max_daily_loss_pct;
+  document.getElementById('maxPosInput').value=c.state.max_positions;
   s.onchange=e=>{symbol=e.target.value;chartFit=false;refresh(true)};
   document.getElementById('tf').onchange=e=>{tf=e.target.value;chartFit=false;refresh(true)};
   initChart();refresh(true);
@@ -79,9 +116,20 @@ function initChart(){
   window.addEventListener('resize',()=>chart.applyOptions({width:el.clientWidth,height:el.clientHeight}));
 }
 function manualRefresh(){refresh(true)}
+async function saveRisk(reset){
+  const msg=document.getElementById('msg');
+  const body={};
+  if(reset){body.funded_amount=Number(document.getElementById('fundInput').value)||1000;}
+  body.risk_pct=Number(document.getElementById('riskInput').value)||1;
+  body.max_daily_loss_pct=Number(document.getElementById('dailyLossInput').value)||3;
+  body.max_positions=Number(document.getElementById('maxPosInput').value)||3;
+  const r=await fetch('/api/risk',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j=await r.json();
+  msg.textContent=reset?('Account funded/reset to $'+Number(j.state.equity).toFixed(2)):'Risk settings saved';
+  await refresh(true);
+}
 async function refresh(force=false){
-  if(loading)return;
-  loading=true;
+  if(loading)return; loading=true;
   const btn=document.getElementById('refreshBtn');
   if(btn){btn.disabled=true;btn.textContent=force?'Refreshing...':'...';}
   try{
@@ -91,6 +139,7 @@ async function refresh(force=false){
       fetch('/api/analysis/'+symbol+q).then(r=>r.json()),
       fetch('/api/positions?t='+Date.now()).then(r=>r.json())
     ]);
+    lastAnalysis=analysis;
     if(ohlc.time&&ohlc.time.length){
       series.setData(ohlc.time.map((t,i)=>({time:t,open:ohlc.open[i],high:ohlc.high[i],low:ohlc.low[i],close:ohlc.close[i]})));
       if(force||!chartFit){chart.timeScale().fitContent();chartFit=true;}
@@ -98,36 +147,69 @@ async function refresh(force=false){
     const ms=document.getElementById('mstatus');
     if(ms){ms.textContent=ohlc.market_open?'MARKET OPEN':'CLOSED (WEEKEND)';ms.className='badge '+(ohlc.market_open?'open':'closed');}
     document.getElementById('lastcandle').textContent=ohlc.last_time?('Last candle: '+ohlc.last_time):'';
+
+    const r=analysis.risk||pos.risk||{};
+    const rs=document.getElementById('rstatus');
+    if(rs){rs.textContent=r.halted?'HALTED: DAILY LOSS':'RISK OK';rs.className='badge '+(r.halted?'halt':'open');}
+    document.getElementById('riskSummary').textContent='Risk/trade: $'+Number(r.risk_per_trade_usd||0).toFixed(2)+
+      ' | Daily PnL: $'+Number(r.daily_pnl||0).toFixed(2)+
+      ' | Daily loss cap: $'+Number(r.daily_loss_limit||0).toFixed(2)+
+      ' | Open: '+(r.open_count||0)+'/'+(r.max_positions||3);
+
     zones.forEach(z=>series.removePriceLine(z));zones=[];
     const z=(analysis.context[tf]||analysis.context['1h']).zones;
     if(z.high&&z.low){
       zones.push(series.createPriceLine({price:z.high,color:'#ef4444',lineWidth:1,lineStyle:2,axisLabelVisible:true}));
       zones.push(series.createPriceLine({price:z.low,color:'#10b981',lineWidth:1,lineStyle:2,axisLabelVisible:true}));
     }
+    const prefPlan=analysis.signal.direction==="bullish"?analysis.plan_long:analysis.plan_short;
+    if(prefPlan){
+      zones.push(series.createPriceLine({price:prefPlan.sl,color:'#f87171',lineWidth:2,lineStyle:0,axisLabelVisible:true,title:'SL'}));
+      zones.push(series.createPriceLine({price:prefPlan.tp,color:'#34d399',lineWidth:2,lineStyle:0,axisLabelVisible:true,title:'TP'}));
+    }
+
     const s=analysis.signal;
     document.getElementById('signal').innerHTML='<div class="sig '+(s.tradeable?'yes':'')+'">'+
       '<div class="row"><b>'+analysis.symbol+'</b><span style="font-weight:700">'+s.score+'/6</span></div>'+
-      '<div style="color:#94a3b8;font-size:12px">'+(s.tradeable?'✅ Tradeable (≥4/6)':'⏳ No trade')+'</div>'+
+      '<div class="row"><span class="muted">Bias</span><b>'+s.bias+'</b></div>'+
+      '<div class="row"><span class="muted">Confidence</span><span>'+s.confidence+'%</span></div>'+
+      '<div style="font-size:12px;color:#cbd5e1;margin:4px 0">'+s.prediction+'</div>'+
       s.reasons.map(r=>'<div style="font-size:12px;color:#cbd5e1">• '+r+'</div>').join('')+'</div>'+
       Object.entries(analysis.context).map(([t,c])=>{
         const cl=c.trend==='bullish'?'bull':c.trend==='bearish'?'bear':'neu';
         return '<div class="row"><span class="tf">'+t+'</span><span class="'+cl+'">'+c.trend+'</span></div>';
       }).join('');
-    document.getElementById('equity').textContent='Equity: $'+Number(pos.equity).toFixed(2);
+
+    const dir=analysis.signal.direction;
+    const pl=dir==="bullish"?analysis.plan_long:analysis.plan_short;
+    const ps=dir==="bullish"?analysis.plan_short:analysis.plan_long;
+    document.getElementById('planbox').innerHTML=pl?
+      '<div class="row"><b>Preferred '+pl.side.toUpperCase()+' Plan</b><span>RR '+pl.rr+':1</span></div>'+
+      '<div class="row"><span>Entry</span><span>'+pl.entry+'</span></div>'+
+      '<div class="row"><span>Stop Loss</span><span class="neg">'+pl.sl+'</span></div>'+
+      '<div class="row"><span>Take Profit</span><span class="pos">'+pl.tp+'</span></div>'+
+      '<div class="row"><span>Lot Size</span><b>'+pl.lot+'</b></div>'+
+      '<div class="row"><span>Dollar Risk</span><b>$'+pl.risk_usd+'</b></div>'+
+      '<div class="muted" style="margin-top:4px">Opposite '+ps.side+': Entry '+ps.entry+' | SL '+ps.sl+' | TP '+ps.tp+' | Lot '+ps.lot+'</div>'
+      :'<div class="muted">Plan unavailable</div>';
+
+    document.getElementById('equity').textContent='Equity: $'+Number(pos.equity).toFixed(2)+' (Funded: $'+Number(pos.funded_amount||pos.equity).toFixed(2)+')';
+
     const openRows=pos.positions||[];
     const closedRows=(pos.closed||[]).slice(-8).reverse();
     let html='';
     if(openRows.length||closedRows.length){
-      html='<table><tr><th>Sym</th><th>Side</th><th>Lot</th><th>Entry</th><th>PnL</th><th></th></tr>';
+      html='<table><tr><th>Sym</th><th>Side</th><th>Lot</th><th>Entry</th><th>SL/TP</th><th>Risk</th><th>PnL</th><th></th></tr>';
       openRows.forEach(x=>{
-        html+='<tr><td>'+x.symbol+'</td><td class="'+(x.side==='long'?'pos':'neg')+'">'+x.side+'</td><td>'+x.lot+'</td><td>'+Number(x.entry).toFixed(2)+'</td><td>open</td><td><button class="close" onclick="closePos(\''+x.id+'\')">Close</button></td></tr>';
+        html+='<tr><td>'+x.symbol+'</td><td class="'+(x.side==='long'?'pos':'neg')+'">'+x.side+'</td><td>'+x.lot+'</td><td>'+Number(x.entry).toFixed(2)+'</td><td>'+Number(x.sl).toFixed(2)+'/'+Number(x.tp).toFixed(2)+'</td><td>$'+Number(x.risk_usd||0).toFixed(2)+'</td><td>open</td><td><button class="close" onclick="closePos(\''+x.id+'\')">Close</button></td></tr>';
       });
       closedRows.forEach(x=>{
-        html+='<tr><td>'+x.symbol+'</td><td class="'+(x.side==='long'?'pos':'neg')+'">'+x.side+'</td><td>'+x.lot+'</td><td>'+Number(x.entry).toFixed(2)+'</td><td class="'+(x.pnl>0?'pos':'neg')+'">'+(x.pnl!=null?Number(x.pnl).toFixed(2):'')+'</td><td></td></tr>';
+        html+='<tr><td>'+x.symbol+'</td><td class="'+(x.side==='long'?'pos':'neg')+'">'+x.side+'</td><td>'+x.lot+'</td><td>'+Number(x.entry).toFixed(2)+'</td><td>'+Number(x.sl).toFixed(2)+'/'+Number(x.tp).toFixed(2)+'</td><td>$'+Number(x.risk_usd||0).toFixed(2)+'</td><td class="'+(x.pnl>0?'pos':'neg')+'">'+(x.pnl!=null?'$'+Number(x.pnl).toFixed(2):'')+'</td><td></td></tr>';
       });
       html+='</table>';
     } else { html='<div class="muted">No positions</div>'; }
     document.getElementById('positions').innerHTML=html;
+
     const sigs=(pos.signals||[]).slice(-6).reverse();
     document.getElementById('logs').innerHTML=sigs.length?
       sigs.map(x=>'<div class="row"><span>'+x.symbol+' '+x.side+'</span><span class="muted">'+new Date(x.time).toLocaleTimeString()+'</span></div>').join('')
@@ -137,12 +219,12 @@ async function refresh(force=false){
 }
 async function manualTrade(side){
   const msg=document.getElementById('msg');
-  msg.textContent='Opening '+side.toUpperCase()+' '+symbol+'...';
+  msg.textContent='Calculating plan and opening '+side.toUpperCase()+' '+symbol+'...';
   try{
     const r=await fetch('/api/orders',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({symbol:symbol,side:side,lot:0.1,reason:'manual button'})});
+      body:JSON.stringify({symbol:symbol,side:side,reason:'manual button'})});
     const j=await r.json();
-    msg.textContent=j.id?('Opened '+side.toUpperCase()+' '+symbol+' @ '+Number(j.entry).toFixed(2)):(j.error||'Failed');
+    msg.textContent=j.id?('Opened '+side.toUpperCase()+' '+symbol+' | Lot '+j.lot+' | SL '+j.sl+' | TP '+j.tp+' | Risk $'+j.risk_usd):(j.error||'Failed');
     await refresh(true);
   }catch(e){msg.textContent='Error: '+e;}
 }
