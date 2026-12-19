@@ -5,6 +5,9 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 import requests
 import pandas as pd
+import os
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
 
 app = FastAPI()
 TWELVE_KEY = "b98682f75e38401883a4e92d98d1f192"
