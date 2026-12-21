@@ -10,6 +10,7 @@ h1{font-size:15px;margin:0}
 .badge.open{background:#10b98122;color:#10b981}.badge.closed{background:#ef444422;color:#ef4444}
 .badge.halt{background:#ef444433;color:#f87171}
 .badge.off{background:#334155;color:#94a3b8}
+.badge.rf{background:#f59e0b22;color:#fbbf24}
 .bar{display:flex;gap:8px;padding:10px 14px;flex-wrap:wrap;align-items:center}
 select,button,input{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:8px 10px;font-size:13px}
 button.primary{background:#10b981;border-color:#10b981;color:#fff;font-weight:600}
@@ -19,11 +20,14 @@ button.close{background:#334155;border-color:#64748b;color:#fff;padding:4px 8px;
 button.small{background:#334155;border-color:#475569;padding:6px 10px;font-size:12px}
 button.on{background:#10b981;border-color:#10b981;color:#fff;font-weight:700}
 button.offbtn{background:#ef4444;border-color:#ef4444;color:#fff;font-weight:700}
-#chart{height:38vh;min-height:230px}
+button.rfon{background:#f59e0b;border-color:#f59e0b;color:#0f172a;font-weight:700}
+button.rfoff{background:#334155;border-color:#475569;color:#cbd5e1;font-weight:600}
+#chart{height:36vh;min-height:220px}
 .panel{padding:12px 14px;border-top:1px solid #1e293b}
 .panel h2{font-size:11px;text-transform:uppercase;color:#94a3b8;margin:0 0 8px}
 .sig{border:1px solid #334155;border-radius:8px;padding:10px;background:#1e293b55}
 .sig.yes{border-color:#10b98155;background:#10b98111}
+.sig.range{border-color:#f59e0b55;background:#f59e0b11}
 .row{display:flex;justify-content:space-between;font-size:13px;padding:4px 0;gap:8px}
 .tf{color:#94a3b8;text-transform:uppercase;font-size:11px}
 .bull{color:#10b981}.bear{color:#ef4444}.neu{color:#64748b}
@@ -41,11 +45,13 @@ th{color:#64748b;font-weight:500;font-size:10px}
 .symchk{display:flex;align-items:center;gap:4px;background:#1e293b;border:1px solid #334155;border-radius:6px;padding:5px 8px;font-size:12px}
 .symchk input{width:auto;padding:0;margin:0}
 .scannerbtns{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.rfbanner{background:#f59e0b18;border:1px solid #f59e0b55;color:#fbbf24;border-radius:6px;padding:6px 8px;font-size:12px;margin-top:6px}
 </style></head><body>
 <header>
   <div><h1>SMC Bot <span class="muted">Thissdax-style</span></h1></div>
   <div style="display:flex;gap:6px;align-items:center">
     <span id="scstatus" class="badge">SCANNER ...</span>
+    <span id="rfstatus" class="badge rf">RF ON</span>
     <span id="mstatus" class="badge">...</span>
     <span id="rstatus" class="badge">RISK OK</span>
     <span class="badge">PAPER</span>
@@ -60,9 +66,10 @@ th{color:#64748b;font-weight:500;font-size:10px}
 <div class="muted" style="padding:0 14px 6px" id="lastcandle"></div>
 
 <div class="panel" style="border-top:1px solid #1e293b">
-  <h2>Auto-Scanner Settings</h2>
+  <h2>Auto-Scanner & Range Filter</h2>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
     <button id="scToggleBtn" class="on" onclick="toggleScanner()">Scanner: ON</button>
+    <button id="rfToggleBtn" class="rfon" onclick="toggleRangeFilter()">Range Filter: ON</button>
     <label class="muted" style="display:flex;align-items:center;gap:6px">Interval
       <select id="scanIntervalInput">
         <option value="30">30 seconds</option>
@@ -71,6 +78,9 @@ th{color:#64748b;font-weight:500;font-size:10px}
         <option value="300">5 minutes</option>
         <option value="600">10 minutes</option>
       </select>
+    </label>
+    <label class="muted" style="display:flex;align-items:center;gap:6px">ADX &lt;
+      <input id="adxThrInput" type="number" step="1" value="20" style="width:64px;padding:6px">
     </label>
   </div>
   <div class="muted" style="margin-top:6px">Symbols to scan automatically:</div>
@@ -134,7 +144,7 @@ th{color:#64748b;font-weight:500;font-size:10px}
 
 <script>
 let chart,series,symbol="XAUUSD",tf="1h",zones=[],chartFit=false,loading=false,lastAnalysis=null;
-let cfgSymbols=[], scannerEnabled=true, scannerSymbols=[];
+let cfgSymbols=[], scannerEnabled=true, scannerSymbols=[], rangeFilterEnabled=true, adxThreshold=20;
 
 function fmtPrice(v, sym){
   if(v===null||v===undefined||isNaN(Number(v))) return '-';
@@ -150,6 +160,13 @@ function renderScannerUI(){
     btn.textContent=scannerEnabled?'Scanner: ON':'Scanner: OFF';
     btn.className=scannerEnabled?'on':'offbtn';
   }
+  const rfBtn=document.getElementById('rfToggleBtn');
+  if(rfBtn){
+    rfBtn.textContent=rangeFilterEnabled?'Range Filter: ON':'Range Filter: OFF';
+    rfBtn.className=rangeFilterEnabled?'rfon':'rfoff';
+  }
+  const thr=document.getElementById('adxThrInput');
+  if(thr && document.activeElement!==thr){ thr.value=adxThreshold; }
   const box=document.getElementById('symChecks');
   if(box){
     box.innerHTML=cfgSymbols.map(s=>{
@@ -170,6 +187,8 @@ function onSymCheck(){
 function applyScannerState(st){
   if(!st)return;
   if(typeof st.scanner_enabled==='boolean') scannerEnabled=st.scanner_enabled;
+  if(typeof st.range_filter_enabled==='boolean') rangeFilterEnabled=st.range_filter_enabled;
+  if(st.adx_threshold!==undefined && st.adx_threshold!==null) adxThreshold=Number(st.adx_threshold);
   if(Array.isArray(st.scanner_symbols)) scannerSymbols=st.scanner_symbols.slice();
   if(st.scan_interval_sec){
     const sel=document.getElementById('scanIntervalInput');
@@ -189,6 +208,11 @@ function applyScannerState(st){
     badge.textContent=scannerEnabled?'SCANNER ON':'SCANNER OFF';
     badge.className='badge '+(scannerEnabled?'open':'off');
   }
+  const rfb=document.getElementById('rfstatus');
+  if(rfb){
+    rfb.textContent=rangeFilterEnabled?('RF ON (ADX<'+adxThreshold+')'):'RF OFF';
+    rfb.className='badge '+(rangeFilterEnabled?'rf':'off');
+  }
   const sum=document.getElementById('scannerSummary');
   if(sum){
     const last=st.last_scan_time?new Date(st.last_scan_time).toISOString().slice(5,16).replace('T',' ')+' UTC':'never';
@@ -205,6 +229,8 @@ fetch('/api/config').then(r=>r.json()).then(c=>{
   document.getElementById('dailyLossInput').value=c.state.max_daily_loss_pct;
   document.getElementById('maxPosInput').value=c.state.max_positions;
   scannerEnabled=!!c.state.scanner_enabled;
+  rangeFilterEnabled=(c.state.range_filter_enabled!==false);
+  adxThreshold=Number(c.state.adx_threshold||20);
   scannerSymbols=(c.state.scanner_symbols&&c.state.scanner_symbols.length)?c.state.scanner_symbols.slice():cfgSymbols.slice();
   applyScannerState(c.state);
   s.onchange=e=>{symbol=e.target.value;chartFit=false;refresh(true)};
@@ -234,12 +260,27 @@ async function toggleScanner(){
   await saveScanner(false);
 }
 
+async function toggleRangeFilter(){
+  rangeFilterEnabled=!rangeFilterEnabled;
+  renderScannerUI();
+  await saveScanner(false);
+}
+
 async function saveScanner(scanNowFlag){
   const msg=document.getElementById('msg');
   const interval=Number(document.getElementById('scanIntervalInput').value)||120;
+  const thrVal=Number(document.getElementById('adxThrInput').value);
+  if(!isNaN(thrVal) && thrVal>=5) adxThreshold=thrVal;
   onSymCheck();
   if(!scannerSymbols.length){scannerSymbols=cfgSymbols.slice();}
-  const body={enabled:scannerEnabled, interval_sec:interval, symbols:scannerSymbols, scan_now:!!scanNowFlag};
+  const body={
+    enabled:scannerEnabled,
+    interval_sec:interval,
+    symbols:scannerSymbols,
+    range_filter_enabled:rangeFilterEnabled,
+    adx_threshold:adxThreshold,
+    scan_now:!!scanNowFlag
+  };
   try{
     const r=await fetch('/api/scanner',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const j=await r.json();
@@ -329,15 +370,23 @@ async function refresh(force=false){
     }
 
     const s=analysis.signal;
-    document.getElementById('signal').innerHTML='<div class="sig '+(s.tradeable?'yes':'')+'">'+
+    const rf=analysis.range_info||{enabled:rangeFilterEnabled,threshold:adxThreshold,adx_1h:s.adx_1h,adx_15m:s.adx_15m,blocked:s.range_blocked};
+    const sigClass=s.tradeable?'yes':(rf.blocked?'range':'');
+    let rfbanner='';
+    if(rf.blocked){
+      rfbanner='<div class="rfbanner">⚠️ RANGE FILTER BLOCKED AUTO-TRADE: ADX(1h) '+Number(rf.adx_1h||0).toFixed(2)+' &lt; '+Number(rf.threshold||20).toFixed(1)+'</div>';
+    }
+    document.getElementById('signal').innerHTML='<div class="sig '+sigClass+'">'+
       '<div class="row"><b>'+analysis.symbol+'</b><span style="font-weight:700">'+s.score+'/6</span></div>'+
       '<div class="row"><span class="muted">Bias</span><b>'+s.bias+'</b></div>'+
       '<div class="row"><span class="muted">Confidence</span><span>'+s.confidence+'%</span></div>'+
+      '<div class="row"><span class="muted">ADX (1h / 15m)</span><span>'+Number(rf.adx_1h||0).toFixed(2)+' / '+Number(rf.adx_15m||0).toFixed(2)+'</span></div>'+
+      rfbanner+
       '<div style="font-size:12px;color:#cbd5e1;margin:4px 0">'+s.prediction+'</div>'+
       s.reasons.map(x=>'<div style="font-size:12px;color:#cbd5e1">• '+x+'</div>').join('')+'</div>'+
       Object.entries(analysis.context).map(([t,c])=>{
         const cl=c.trend==='bullish'?'bull':c.trend==='bearish'?'bear':'neu';
-        return '<div class="row"><span class="tf">'+t+'</span><span class="'+cl+'">'+c.trend+'</span></div>';
+        return '<div class="row"><span class="tf">'+t+' <span class="muted">ADX '+Number(c.adx||0).toFixed(1)+'</span></span><span class="'+cl+'">'+c.trend+'</span></div>';
       }).join('');
 
     const dir=analysis.signal.direction;
