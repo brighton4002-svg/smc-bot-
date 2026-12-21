@@ -22,6 +22,7 @@ CACHE = {}
 TTL = {"5m":60,"15m":120,"1h":300,"4h":900,"1d":1800,"1w":3600}
 STATE_FILE = Path(__file__).parent / "state.json"
 LOCK = threading.Lock()
+SCAN_WAKE = threading.Event()
 
 UPSTASH_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
 UPSTASH_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
@@ -45,6 +46,11 @@ STATE = {
     "positions": [],
     "closed": [],
     "signals": [],
+    "scanner_enabled": True,
+    "scan_interval_sec": 120,
+    "scanner_symbols": list(SYMBOLS),
+    "last_scan_time": None,
+    "last_scan_summary": "Not scanned yet",
 }
 
 def send_alert(text):
@@ -94,6 +100,19 @@ def _load_state():
         for k in STATE.keys():
             if k in data:
                 STATE[k] = data[k]
+    # sanitize scanner fields
+    if not isinstance(STATE.get("scanner_symbols"), list):
+        STATE["scanner_symbols"] = list(SYMBOLS)
+    else:
+        STATE["scanner_symbols"] = [s for s in STATE["scanner_symbols"] if s in SYMBOLS]
+        if not STATE["scanner_symbols"]:
+            STATE["scanner_symbols"] = list(SYMBOLS)
+    try:
+        STATE["scan_interval_sec"] = max(30, min(int(STATE.get("scan_interval_sec", 120)), 3600))
+    except Exception:
+        STATE["scan_interval_sec"] = 120
+    if not isinstance(STATE.get("scanner_enabled"), bool):
+        STATE["scanner_enabled"] = True
     check_daily_reset()
 
 def _save_state_unlocked():
@@ -478,51 +497,93 @@ def close_paper_trade(pid, force=False):
     send_alert(f"Closed {pos['symbol']} {pos['side']} @ {px:.2f} | PnL: ${pnl:.2f} | Equity: ${STATE['equity']:.2f}")
     return pos
 
-async def scan():
-    await asyncio.sleep(10)
-    while True:
+def manage_open_positions():
+    with LOCK:
+        open_list = list(STATE["positions"])
+    for pos in open_list:
+        px = latest(pos["symbol"], force=False)
+        if px is None:
+            continue
+        hit = False
+        if pos["side"] == "long" and (px <= pos["sl"] or px >= pos["tp"]):
+            hit = True
+        if pos["side"] == "short" and (px >= pos["sl"] or px <= pos["tp"]):
+            hit = True
+        if hit:
+            close_paper_trade(pos["id"], force=False)
+
+def run_auto_scan():
+    opened = []
+    checked = 0
+    symbols_to_scan = [s for s in STATE.get("scanner_symbols", SYMBOLS) if s in SYMBOLS]
+    rs = risk_status(force=False)
+    if rs["halted"]:
+        return [], "Halted: daily loss limit reached"
+    if rs["open_count"] >= rs["max_positions"]:
+        return [], f"Max positions reached ({rs['open_count']}/{rs['max_positions']})"
+
+    for sym in symbols_to_scan:
         try:
             with LOCK:
-                open_list = list(STATE["positions"])
-            for pos in open_list:
-                px = latest(pos["symbol"], force=False)
-                if px is None:
+                if any(p["symbol"] == sym for p in STATE["positions"]):
                     continue
-                hit = False
-                if pos["side"] == "long" and (px <= pos["sl"] or px >= pos["tp"]):
-                    hit = True
-                if pos["side"] == "short" and (px >= pos["sl"] or px <= pos["tp"]):
-                    hit = True
-                if hit:
-                    close_paper_trade(pos["id"], force=False)
+                if len(STATE["positions"]) >= STATE["max_positions"]:
+                    break
+            checked += 1
+            ctx = build_ctx(sym, force=False)
+            sig = score(ctx)
+            if not sig["tradeable"]:
+                continue
+            trend = ctx["5m"]["trend"]
+            if trend not in ("bullish", "bearish"):
+                continue
+            side = "long" if trend == "bullish" else "short"
+            plan = compute_trade_plan(sym, side, ctx=ctx, force=False)
+            if not plan:
+                continue
+            res = open_paper_trade(
+                sym, side,
+                reason=f"Auto {sig['score']}/6: {sig['bias']} | " + "; ".join(sig["reasons"]),
+                plan=plan,
+            )
+            if isinstance(res, dict) and res.get("id"):
+                opened.append(f"{sym} {side}")
+            time.sleep(0.5)
+        except Exception as e:
+            print("scan sym err:", sym, e)
 
-            rs = risk_status(force=False)
-            if not rs["halted"] and rs["open_count"] < rs["max_positions"]:
-                for sym in SYMBOLS:
-                    try:
-                        with LOCK:
-                            if any(p["symbol"] == sym for p in STATE["positions"]):
-                                continue
-                            if len(STATE["positions"]) >= STATE["max_positions"]:
-                                break
-                        ctx = build_ctx(sym, force=False)
-                        sig = score(ctx)
-                        if not sig["tradeable"]:
-                            continue
-                        trend = ctx["5m"]["trend"]
-                        if trend not in ("bullish", "bearish"):
-                            continue
-                        side = "long" if trend == "bullish" else "short"
-                        plan = compute_trade_plan(sym, side, ctx=ctx, force=False)
-                        if not plan:
-                            continue
-                        open_paper_trade(sym, side, reason=f"Auto {sig['score']}/6: {sig['bias']} | " + "; ".join(sig["reasons"]), plan=plan)
-                        await asyncio.sleep(1)
-                    except Exception as e:
-                        print("scan sym err:", sym, e)
+    if opened:
+        summary = "Opened: " + ", ".join(opened)
+    else:
+        summary = f"Scanned {checked} symbol(s), no 4/6 setup"
+    return opened, summary
+
+async def scan():
+    await asyncio.sleep(8)
+    while True:
+        try:
+            manage_open_positions()
+            if STATE.get("scanner_enabled", True):
+                _, summary = run_auto_scan()
+                with LOCK:
+                    STATE["last_scan_time"] = datetime.utcnow().isoformat()
+                    STATE["last_scan_summary"] = summary
+                    _save_state_unlocked()
+            else:
+                with LOCK:
+                    STATE["last_scan_summary"] = "Scanner OFF (SL/TP monitoring active)"
+                    _save_state_unlocked()
         except Exception as e:
             print("scan err:", e)
-        await asyncio.sleep(120)
+
+        interval = max(30, min(int(STATE.get("scan_interval_sec", 120)), 3600))
+        waited = 0
+        while waited < interval:
+            if SCAN_WAKE.is_set():
+                SCAN_WAKE.clear()
+                break
+            await asyncio.sleep(1)
+            waited += 1
 
 @app.on_event("startup")
 async def startup():
@@ -540,20 +601,36 @@ class RiskReq(BaseModel):
     max_daily_loss_pct: float | None = None
     max_positions: int | None = None
 
+class ScannerReq(BaseModel):
+    enabled: bool | None = None
+    interval_sec: int | None = None
+    symbols: list[str] | None = None
+    scan_now: bool = False
+
 class PlanReq(BaseModel):
     symbol: str
     side: str
 
 @app.get("/api/config")
 def cfg():
-    return {"symbols": SYMBOLS, "mode": "paper", "threshold": 4, "state": {
-        "equity": STATE["equity"],
-        "funded_amount": STATE["funded_amount"],
-        "risk_pct": STATE["risk_pct"],
-        "max_daily_loss_pct": STATE["max_daily_loss_pct"],
-        "max_positions": STATE["max_positions"],
-        "risk": risk_status(force=False),
-    }}
+    return {
+        "symbols": SYMBOLS,
+        "mode": "paper",
+        "threshold": 4,
+        "state": {
+            "equity": STATE["equity"],
+            "funded_amount": STATE["funded_amount"],
+            "risk_pct": STATE["risk_pct"],
+            "max_daily_loss_pct": STATE["max_daily_loss_pct"],
+            "max_positions": STATE["max_positions"],
+            "scanner_enabled": STATE["scanner_enabled"],
+            "scan_interval_sec": STATE["scan_interval_sec"],
+            "scanner_symbols": STATE["scanner_symbols"],
+            "last_scan_time": STATE["last_scan_time"],
+            "last_scan_summary": STATE["last_scan_summary"],
+            "risk": risk_status(force=False),
+        },
+    }
 
 @app.post("/api/risk")
 def update_risk(req: RiskReq):
@@ -575,6 +652,33 @@ def update_risk(req: RiskReq):
             STATE["max_positions"] = max(1, min(int(req.max_positions), 10))
         _save_state_unlocked()
     return {"ok": True, "state": STATE, "risk": risk_status(force=False)}
+
+@app.post("/api/scanner")
+def update_scanner(req: ScannerReq):
+    with LOCK:
+        if req.enabled is not None:
+            STATE["scanner_enabled"] = bool(req.enabled)
+        if req.interval_sec is not None:
+            STATE["scan_interval_sec"] = max(30, min(int(req.interval_sec), 3600))
+        if req.symbols is not None:
+            picked = [s for s in req.symbols if s in SYMBOLS]
+            STATE["scanner_symbols"] = picked if picked else list(SYMBOLS)
+        _save_state_unlocked()
+    if req.scan_now:
+        SCAN_WAKE.set()
+    return {
+        "ok": True,
+        "scanner_enabled": STATE["scanner_enabled"],
+        "scan_interval_sec": STATE["scan_interval_sec"],
+        "scanner_symbols": STATE["scanner_symbols"],
+        "last_scan_time": STATE["last_scan_time"],
+        "last_scan_summary": STATE["last_scan_summary"],
+    }
+
+@app.post("/api/scanner/trigger")
+def trigger_scan():
+    SCAN_WAKE.set()
+    return {"ok": True, "message": "Scan triggered"}
 
 @app.post("/api/plan")
 def get_plan(req: PlanReq):
@@ -676,4 +780,4 @@ def tg_test():
 
 @app.get("/")
 def root():
-    return FileResponse(Path(__file__).parent / "index.html") 
+    return FileResponse(Path(__file__).parent / "index.html")
