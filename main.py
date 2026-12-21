@@ -119,19 +119,6 @@ def check_daily_reset():
         STATE["day_start_equity"] = STATE["equity"]
         STATE["daily_pnl"] = 0.0
 
-def risk_status():
-    check_daily_reset()
-    limit = abs(STATE["day_start_equity"] * (STATE["max_daily_loss_pct"] / 100.0))
-    halted = STATE["daily_pnl"] <= -limit and limit > 0
-    return {
-        "halted": halted,
-        "daily_pnl": round(STATE["daily_pnl"], 2),
-        "daily_loss_limit": round(limit, 2),
-        "risk_per_trade_usd": round(STATE["equity"] * (STATE["risk_pct"] / 100.0), 2),
-        "open_count": len(STATE["positions"]),
-        "max_positions": STATE["max_positions"],
-    }
-
 _load_state()
 
 def _cache_get(k):
@@ -327,18 +314,19 @@ def score(ctx):
         "direction": direction,
     }
 
-def latest(symbol, force=True):
+def latest(symbol, force=False):
     df = ohlc(symbol, "5m", 2, force=force)
     return float(df["close"].iloc[-1]) if not df.empty else None
 
-def compute_trade_plan(symbol, side, ctx=None, price=None):
+def compute_trade_plan(symbol, side, ctx=None, price=None, df15=None, force=False):
     if ctx is None:
-        ctx = build_ctx(symbol, force=True)
+        ctx = build_ctx(symbol, force=force)
     if price is None:
-        price = latest(symbol, force=True)
+        price = latest(symbol, force=force)
     if price is None:
         return None
-    df15 = ohlc(symbol, "15m", 100, force=True)
+    if df15 is None:
+        df15 = ohlc(symbol, "15m", 100, force=force)
     atr15 = atr(df15) if not df15.empty else price * 0.002
     if atr15 <= 0:
         atr15 = price * 0.002
@@ -370,14 +358,14 @@ def compute_trade_plan(symbol, side, ctx=None, price=None):
     return {
         "symbol": symbol,
         "side": side,
-        "entry": round(price, 4),
-        "sl": round(sl, 4),
-        "tp": round(tp, 4),
+        "entry": round(price, 5),
+        "sl": round(sl, 5),
+        "tp": round(tp, 5),
         "rr": rr,
         "lot": lot,
         "risk_usd": actual_risk,
         "risk_pct": risk_pct,
-        "atr": round(atr15, 4),
+        "atr": round(atr15, 5),
     }
 
 def calc_pnl(pos, exit_price):
@@ -385,16 +373,55 @@ def calc_pnl(pos, exit_price):
     mult = contract_value(pos["symbol"], pos["entry"])
     return round((exit_price - pos["entry"]) * d * pos["lot"] * mult, 2)
 
+def unrealized_pnl(force=False):
+    with LOCK:
+        positions = list(STATE["positions"])
+    total = 0.0
+    for p in positions:
+        px = latest(p["symbol"], force=force)
+        if px is None:
+            px = float(p["entry"])
+        total += calc_pnl(p, px)
+    return round(total, 2)
+
+def compute_risk_status(floating_pnl=None):
+    check_daily_reset()
+    if floating_pnl is None:
+        floating_pnl = unrealized_pnl()
+    floating_pnl = round(float(floating_pnl), 2)
+    total_day = round(STATE["daily_pnl"] + floating_pnl, 2)
+    limit = abs(STATE["day_start_equity"] * (STATE["max_daily_loss_pct"] / 100.0))
+    halted = total_day <= -limit and limit > 0
+    return {
+        "halted": halted,
+        "daily_pnl": round(STATE["daily_pnl"], 2),
+        "floating_pnl": floating_pnl,
+        "total_day_pnl": total_day,
+        "daily_loss_limit": round(limit, 2),
+        "risk_per_trade_usd": round(STATE["equity"] * (STATE["risk_pct"] / 100.0), 2),
+        "open_count": len(STATE["positions"]),
+        "max_positions": STATE["max_positions"],
+    }
+
+def risk_status(force=False, floating_pnl=None):
+    if floating_pnl is None:
+        floating_pnl = unrealized_pnl(force=force)
+    return compute_risk_status(floating_pnl)
+
 def open_paper_trade(symbol, side, lot=None, reason="manual", plan=None):
-    rs = risk_status()
+    rs = risk_status(force=False)
     if rs["halted"]:
-        return {"error": "Trading halted: daily loss limit reached"}
-    if len(STATE["positions"]) >= STATE["max_positions"]:
-        return {"error": f"Max open positions ({STATE['max_positions']}) reached"}
+        return {"error": f"Trading halted: daily loss limit reached (Total day ${rs['total_day_pnl']:.2f}, limit ${rs['daily_loss_limit']:.2f})"}
+
+    with LOCK:
+        if any(p["symbol"] == symbol for p in STATE["positions"]):
+            return {"error": f"Already have an open {symbol} position"}
+        if len(STATE["positions"]) >= STATE["max_positions"]:
+            return {"error": f"Max open positions ({STATE['max_positions']}) reached"}
 
     ctx = build_ctx(symbol, force=True)
     if plan is None:
-        plan = compute_trade_plan(symbol, side, ctx=ctx)
+        plan = compute_trade_plan(symbol, side, ctx=ctx, force=True)
     if not plan:
         return {"error": "No price available"}
     if lot is not None and lot > 0:
@@ -417,6 +444,10 @@ def open_paper_trade(symbol, side, lot=None, reason="manual", plan=None):
         "reason": reason,
     }
     with LOCK:
+        if any(p["symbol"] == symbol for p in STATE["positions"]):
+            return {"error": f"Already have an open {symbol} position"}
+        if len(STATE["positions"]) >= STATE["max_positions"]:
+            return {"error": f"Max open positions ({STATE['max_positions']}) reached"}
         STATE["positions"].append(pos)
         STATE["signals"].append({
             "time": pos["time"], "symbol": symbol, "side": side,
@@ -426,12 +457,12 @@ def open_paper_trade(symbol, side, lot=None, reason="manual", plan=None):
     send_alert(f"Opened {side.upper()} {symbol} | Lot {pos['lot']} | Entry {pos['entry']} | SL {pos['sl']} | TP {pos['tp']} | Risk ${pos['risk_usd']}")
     return pos
 
-def close_paper_trade(pid):
+def close_paper_trade(pid, force=False):
     with LOCK:
         pos = next((p for p in STATE["positions"] if p["id"] == pid), None)
     if not pos:
         return None
-    px = latest(pos["symbol"], force=True) or pos["entry"]
+    px = latest(pos["symbol"], force=force) or pos["entry"]
     pnl = calc_pnl(pos, px)
     with LOCK:
         if pos not in STATE["positions"]:
@@ -454,7 +485,7 @@ async def scan():
             with LOCK:
                 open_list = list(STATE["positions"])
             for pos in open_list:
-                px = latest(pos["symbol"], force=True)
+                px = latest(pos["symbol"], force=False)
                 if px is None:
                     continue
                 hit = False
@@ -463,25 +494,32 @@ async def scan():
                 if pos["side"] == "short" and (px >= pos["sl"] or px <= pos["tp"]):
                     hit = True
                 if hit:
-                    close_paper_trade(pos["id"])
+                    close_paper_trade(pos["id"], force=False)
 
-            if not risk_status()["halted"] and len(STATE["positions"]) < STATE["max_positions"]:
+            rs = risk_status(force=False)
+            if not rs["halted"] and rs["open_count"] < rs["max_positions"]:
                 for sym in SYMBOLS:
-                    with LOCK:
-                        if any(p["symbol"] == sym for p in STATE["positions"]):
+                    try:
+                        with LOCK:
+                            if any(p["symbol"] == sym for p in STATE["positions"]):
+                                continue
+                            if len(STATE["positions"]) >= STATE["max_positions"]:
+                                break
+                        ctx = build_ctx(sym, force=False)
+                        sig = score(ctx)
+                        if not sig["tradeable"]:
                             continue
-                    ctx = build_ctx(sym)
-                    sig = score(ctx)
-                    if not sig["tradeable"]:
-                        continue
-                    trend = ctx["5m"]["trend"]
-                    if trend not in ("bullish", "bearish"):
-                        continue
-                    side = "long" if trend == "bullish" else "short"
-                    plan = compute_trade_plan(sym, side, ctx=ctx)
-                    if not plan:
-                        continue
-                    open_paper_trade(sym, side, reason=f"Auto {sig['score']}/6: {sig['bias']} | " + "; ".join(sig["reasons"]), plan=plan)
+                        trend = ctx["5m"]["trend"]
+                        if trend not in ("bullish", "bearish"):
+                            continue
+                        side = "long" if trend == "bullish" else "short"
+                        plan = compute_trade_plan(sym, side, ctx=ctx, force=False)
+                        if not plan:
+                            continue
+                        open_paper_trade(sym, side, reason=f"Auto {sig['score']}/6: {sig['bias']} | " + "; ".join(sig["reasons"]), plan=plan)
+                        await asyncio.sleep(1)
+                    except Exception as e:
+                        print("scan sym err:", sym, e)
         except Exception as e:
             print("scan err:", e)
         await asyncio.sleep(120)
@@ -514,7 +552,7 @@ def cfg():
         "risk_pct": STATE["risk_pct"],
         "max_daily_loss_pct": STATE["max_daily_loss_pct"],
         "max_positions": STATE["max_positions"],
-        "risk": risk_status(),
+        "risk": risk_status(force=False),
     }}
 
 @app.post("/api/risk")
@@ -525,6 +563,7 @@ def update_risk(req: RiskReq):
             STATE["equity"] = round(req.funded_amount, 2)
             STATE["day_start_equity"] = round(req.funded_amount, 2)
             STATE["daily_pnl"] = 0.0
+            STATE["day_date"] = today_str()
             STATE["positions"] = []
             STATE["closed"] = []
             STATE["signals"] = []
@@ -535,14 +574,14 @@ def update_risk(req: RiskReq):
         if req.max_positions is not None:
             STATE["max_positions"] = max(1, min(int(req.max_positions), 10))
         _save_state_unlocked()
-    return {"ok": True, "state": STATE, "risk": risk_status()}
+    return {"ok": True, "state": STATE, "risk": risk_status(force=False)}
 
 @app.post("/api/plan")
 def get_plan(req: PlanReq):
     side = req.side.lower()
     if side not in ("long", "short"):
         return {"error": "side must be long or short"}
-    plan = compute_trade_plan(req.symbol, side)
+    plan = compute_trade_plan(req.symbol, side, force=True)
     if not plan:
         return {"error": "no price available"}
     return plan
@@ -566,23 +605,42 @@ def get_ohlc(symbol: str, tf: str, force: int = 0):
 
 @app.get("/api/analysis/{symbol}")
 def get_analysis(symbol: str, force: int = 0):
-    ctx = build_ctx(symbol, force=bool(force))
+    f = bool(force)
+    ctx = build_ctx(symbol, force=f)
     sig = score(ctx)
-    plan_long = compute_trade_plan(symbol, "long", ctx=ctx)
-    plan_short = compute_trade_plan(symbol, "short", ctx=ctx)
+    px = latest(symbol, force=f)
+    df15 = ohlc(symbol, "15m", 100, force=f)
+    plan_long = compute_trade_plan(symbol, "long", ctx=ctx, price=px, df15=df15, force=f)
+    plan_short = compute_trade_plan(symbol, "short", ctx=ctx, price=px, df15=df15, force=f)
     return {
         "symbol": symbol,
         "signal": sig,
         "plan_long": plan_long,
         "plan_short": plan_short,
-        "risk": risk_status(),
+        "risk": risk_status(force=f),
         "context": {tf: {"trend":ctx[tf]["trend"],"zones":ctx[tf]["zones"],"sweeps":ctx[tf]["sweeps"]} for tf in ctx},
     }
 
 @app.get("/api/positions")
-def get_pos():
+def get_pos(force: int = 0):
+    f = bool(force)
     with LOCK:
-        return json.loads(json.dumps(STATE, default=str)) | {"risk": risk_status()}
+        snap = json.loads(json.dumps(STATE, default=str))
+    live_positions = []
+    total_unreal = 0.0
+    for p in snap.get("positions", []):
+        px = latest(p["symbol"], force=f)
+        if px is None:
+            px = float(p["entry"])
+        upnl = calc_pnl(p, px)
+        p["current_price"] = round(float(px), 5)
+        p["unrealized_pnl"] = upnl
+        total_unreal += upnl
+        live_positions.append(p)
+    snap["positions"] = live_positions
+    snap["total_unrealized_pnl"] = round(total_unreal, 2)
+    snap["risk"] = compute_risk_status(round(total_unreal, 2))
+    return snap
 
 @app.post("/api/orders")
 def place_order(req: OrderReq):
@@ -593,10 +651,22 @@ def place_order(req: OrderReq):
 
 @app.api_route("/api/close/{pid}", methods=["GET", "POST"])
 def close_pos(pid: str):
-    pos = close_paper_trade(pid)
+    pos = close_paper_trade(pid, force=True)
     if not pos:
         return {"ok": False}
     return {"ok": True, "pnl": pos["pnl"]}
+
+@app.post("/api/close_all")
+def close_all():
+    with LOCK:
+        ids = [p["id"] for p in STATE["positions"]]
+    closed_results = []
+    for pid in ids:
+        res = close_paper_trade(pid, force=False)
+        if res:
+            closed_results.append(res)
+    total_pnl = round(sum(r.get("pnl", 0) for r in closed_results), 2)
+    return {"ok": True, "closed": len(closed_results), "pnl": total_pnl, "risk": risk_status(force=True)}
 
 @app.get("/api/alert/test")
 @app.get("/api/telegram/test")
@@ -606,4 +676,4 @@ def tg_test():
 
 @app.get("/")
 def root():
-    return FileResponse(Path(__file__).parent / "index.html")
+    return FileResponse(Path(__file__).parent / "index.html") 
