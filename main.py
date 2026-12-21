@@ -49,6 +49,8 @@ STATE = {
     "scanner_enabled": True,
     "scan_interval_sec": 120,
     "scanner_symbols": list(SYMBOLS),
+    "range_filter_enabled": True,
+    "adx_threshold": 20.0,
     "last_scan_time": None,
     "last_scan_summary": "Not scanned yet",
 }
@@ -100,7 +102,6 @@ def _load_state():
         for k in STATE.keys():
             if k in data:
                 STATE[k] = data[k]
-    # sanitize scanner fields
     if not isinstance(STATE.get("scanner_symbols"), list):
         STATE["scanner_symbols"] = list(SYMBOLS)
     else:
@@ -113,6 +114,12 @@ def _load_state():
         STATE["scan_interval_sec"] = 120
     if not isinstance(STATE.get("scanner_enabled"), bool):
         STATE["scanner_enabled"] = True
+    if not isinstance(STATE.get("range_filter_enabled"), bool):
+        STATE["range_filter_enabled"] = True
+    try:
+        STATE["adx_threshold"] = max(5.0, min(float(STATE.get("adx_threshold", 20.0)), 50.0))
+    except Exception:
+        STATE["adx_threshold"] = 20.0
     check_daily_reset()
 
 def _save_state_unlocked():
@@ -237,9 +244,34 @@ def swings(df, w=2):
 def atr(df, period=14):
     if df is None or len(df) < period + 1:
         return 0.0
-    h, l, c = df["high"], df["low"], df["close"]
+    h, l, c = df["high"].astype(float), df["low"].astype(float), df["close"].astype(float)
     tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
-    return float(tr.rolling(period).mean().iloc[-1])
+    val = tr.rolling(period).mean().iloc[-1]
+    return float(val) if not pd.isna(val) else 0.0
+
+def adx(df, period=14):
+    if df is None or len(df) < period * 2:
+        return 0.0
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    close = df["close"].astype(float)
+    up = high.diff()
+    down = -low.diff()
+    plus_dm = pd.Series(0.0, index=df.index)
+    minus_dm = pd.Series(0.0, index=df.index)
+    plus_dm[(up > down) & (up > 0)] = up[(up > down) & (up > 0)]
+    minus_dm[(down > up) & (down > 0)] = down[(down > up) & (down > 0)]
+    tr1 = high - low
+    tr2 = (high - close.shift()).abs()
+    tr3 = (low - close.shift()).abs()
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    atr_s = tr.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
+    plus_di = 100 * (plus_dm.ewm(alpha=1/period, min_periods=period, adjust=False).mean() / atr_s)
+    minus_di = 100 * (minus_dm.ewm(alpha=1/period, min_periods=period, adjust=False).mean() / atr_s)
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, 1e-9)
+    adx_s = dx.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
+    val = adx_s.iloc[-1]
+    return round(float(val), 2) if not pd.isna(val) else 0.0
 
 def contract_value(sym, price):
     if "XAU" in sym:
@@ -253,7 +285,7 @@ def contract_value(sym, price):
 def analyse(df):
     if df is None or df.empty or len(df) < 30:
         return {"trend":"neutral","zones":{"pd":"neutral","high":0,"low":0},"sweeps":[],"fvg":0,
-                "atr":0.0,"swing_high":0.0,"swing_low":0.0}
+                "atr":0.0,"adx":0.0,"swing_high":0.0,"swing_low":0.0}
     sw = swings(df)
     highs = [s for s in sw if s[2] == "high"]
     lows  = [s for s in sw if s[2] == "low"]
@@ -274,6 +306,7 @@ def analyse(df):
         "sweeps": sweeps,
         "fvg": fvg,
         "atr": atr(df),
+        "adx": adx(df),
         "swing_high": highs[-1][1] if highs else hi,
         "swing_low": lows[-1][1] if lows else lo,
     }
@@ -283,6 +316,22 @@ def build_ctx(symbol, force=False):
     for tf in ["1w","1d","4h","1h","15m","5m"]:
         out[tf] = analyse(ohlc(symbol, tf, force=force))
     return out
+
+def range_info_from_ctx(ctx):
+    adx_1h = float(ctx.get("1h", {}).get("adx", 0.0))
+    adx_15m = float(ctx.get("15m", {}).get("adx", 0.0))
+    enabled = bool(STATE.get("range_filter_enabled", True))
+    threshold = float(STATE.get("adx_threshold", 20.0))
+    is_ranging = adx_1h < threshold
+    blocked = enabled and is_ranging
+    return {
+        "enabled": enabled,
+        "threshold": threshold,
+        "adx_1h": adx_1h,
+        "adx_15m": adx_15m,
+        "is_ranging": is_ranging,
+        "blocked": blocked,
+    }
 
 def score(ctx):
     pts, reasons = 0, []
@@ -322,15 +371,28 @@ def score(ctx):
     if pts >= 4:
         prediction = f"{bias}: setup valid ({pts}/6). Execute {direction.upper()} if price holds structure."
 
+    rf = range_info_from_ctx(ctx)
+    raw_tradeable = pts >= 4
+    tradeable = raw_tradeable and not rf["blocked"]
+
+    if rf["blocked"]:
+        bias = "RANGING / CHOP (Filtered)"
+        prediction = f"Range filter active: ADX(1h) {rf['adx_1h']:.2f} < {rf['threshold']:.1f}. Waiting for trend expansion (score {pts}/6)."
+        reasons.append(f"Range filter: ADX(1h) {rf['adx_1h']:.2f} < {rf['threshold']:.1f}")
+
     return {
         "score": pts,
         "reasons": reasons,
-        "tradeable": pts >= 4,
+        "tradeable": tradeable,
+        "raw_tradeable": raw_tradeable,
         "threshold": 4,
         "bias": bias,
         "confidence": confidence,
         "prediction": prediction,
         "direction": direction,
+        "range_blocked": rf["blocked"],
+        "adx_1h": rf["adx_1h"],
+        "adx_15m": rf["adx_15m"],
     }
 
 def latest(symbol, force=False):
@@ -514,6 +576,7 @@ def manage_open_positions():
 
 def run_auto_scan():
     opened = []
+    ranging_skipped = 0
     checked = 0
     symbols_to_scan = [s for s in STATE.get("scanner_symbols", SYMBOLS) if s in SYMBOLS]
     rs = risk_status(force=False)
@@ -532,6 +595,9 @@ def run_auto_scan():
             checked += 1
             ctx = build_ctx(sym, force=False)
             sig = score(ctx)
+            if sig.get("range_blocked"):
+                ranging_skipped += 1
+                continue
             if not sig["tradeable"]:
                 continue
             trend = ctx["5m"]["trend"]
@@ -554,6 +620,8 @@ def run_auto_scan():
 
     if opened:
         summary = "Opened: " + ", ".join(opened)
+    elif ranging_skipped:
+        summary = f"Scanned {checked} symbol(s); {ranging_skipped} skipped by Range Filter (ADX < {STATE.get('adx_threshold', 20)})"
     else:
         summary = f"Scanned {checked} symbol(s), no 4/6 setup"
     return opened, summary
@@ -605,6 +673,8 @@ class ScannerReq(BaseModel):
     enabled: bool | None = None
     interval_sec: int | None = None
     symbols: list[str] | None = None
+    range_filter_enabled: bool | None = None
+    adx_threshold: float | None = None
     scan_now: bool = False
 
 class PlanReq(BaseModel):
@@ -626,6 +696,8 @@ def cfg():
             "scanner_enabled": STATE["scanner_enabled"],
             "scan_interval_sec": STATE["scan_interval_sec"],
             "scanner_symbols": STATE["scanner_symbols"],
+            "range_filter_enabled": STATE["range_filter_enabled"],
+            "adx_threshold": STATE["adx_threshold"],
             "last_scan_time": STATE["last_scan_time"],
             "last_scan_summary": STATE["last_scan_summary"],
             "risk": risk_status(force=False),
@@ -663,6 +735,10 @@ def update_scanner(req: ScannerReq):
         if req.symbols is not None:
             picked = [s for s in req.symbols if s in SYMBOLS]
             STATE["scanner_symbols"] = picked if picked else list(SYMBOLS)
+        if req.range_filter_enabled is not None:
+            STATE["range_filter_enabled"] = bool(req.range_filter_enabled)
+        if req.adx_threshold is not None:
+            STATE["adx_threshold"] = max(5.0, min(float(req.adx_threshold), 50.0))
         _save_state_unlocked()
     if req.scan_now:
         SCAN_WAKE.set()
@@ -671,6 +747,8 @@ def update_scanner(req: ScannerReq):
         "scanner_enabled": STATE["scanner_enabled"],
         "scan_interval_sec": STATE["scan_interval_sec"],
         "scanner_symbols": STATE["scanner_symbols"],
+        "range_filter_enabled": STATE["range_filter_enabled"],
+        "adx_threshold": STATE["adx_threshold"],
         "last_scan_time": STATE["last_scan_time"],
         "last_scan_summary": STATE["last_scan_summary"],
     }
@@ -712,6 +790,7 @@ def get_analysis(symbol: str, force: int = 0):
     f = bool(force)
     ctx = build_ctx(symbol, force=f)
     sig = score(ctx)
+    rf = range_info_from_ctx(ctx)
     px = latest(symbol, force=f)
     df15 = ohlc(symbol, "15m", 100, force=f)
     plan_long = compute_trade_plan(symbol, "long", ctx=ctx, price=px, df15=df15, force=f)
@@ -719,10 +798,11 @@ def get_analysis(symbol: str, force: int = 0):
     return {
         "symbol": symbol,
         "signal": sig,
+        "range_info": rf,
         "plan_long": plan_long,
         "plan_short": plan_short,
         "risk": risk_status(force=f),
-        "context": {tf: {"trend":ctx[tf]["trend"],"zones":ctx[tf]["zones"],"sweeps":ctx[tf]["sweeps"]} for tf in ctx},
+        "context": {tf: {"trend":ctx[tf]["trend"],"zones":ctx[tf]["zones"],"sweeps":ctx[tf]["sweeps"],"adx":ctx[tf]["adx"]} for tf in ctx},
     }
 
 @app.get("/api/positions")
