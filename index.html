@@ -9,6 +9,7 @@ h1{font-size:15px;margin:0}
 .badge{background:#f59e0b22;color:#f59e0b;padding:3px 8px;border-radius:4px;font-size:11px;font-weight:600}
 .badge.open{background:#10b98122;color:#10b981}.badge.closed{background:#ef444422;color:#ef4444}
 .badge.halt{background:#ef444433;color:#f87171}
+.badge.off{background:#334155;color:#94a3b8}
 .bar{display:flex;gap:8px;padding:10px 14px;flex-wrap:wrap;align-items:center}
 select,button,input{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:8px 10px;font-size:13px}
 button.primary{background:#10b981;border-color:#10b981;color:#fff;font-weight:600}
@@ -16,7 +17,9 @@ button.long{background:#10b981;border-color:#10b981;color:#fff;font-weight:700;f
 button.short{background:#ef4444;border-color:#ef4444;color:#fff;font-weight:700;flex:1;padding:10px}
 button.close{background:#334155;border-color:#64748b;color:#fff;padding:4px 8px;font-size:11px}
 button.small{background:#334155;border-color:#475569;padding:6px 10px;font-size:12px}
-#chart{height:40vh;min-height:240px}
+button.on{background:#10b981;border-color:#10b981;color:#fff;font-weight:700}
+button.offbtn{background:#ef4444;border-color:#ef4444;color:#fff;font-weight:700}
+#chart{height:38vh;min-height:230px}
 .panel{padding:12px 14px;border-top:1px solid #1e293b}
 .panel h2{font-size:11px;text-transform:uppercase;color:#94a3b8;margin:0 0 8px}
 .sig{border:1px solid #334155;border-radius:8px;padding:10px;background:#1e293b55}
@@ -34,10 +37,15 @@ th{color:#64748b;font-weight:500;font-size:10px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .planbox{background:#0b1220;border:1px solid #334155;border-radius:8px;padding:8px;margin-top:8px}
 .upnlbox{background:#0b1220;border:1px solid #334155;border-radius:8px;padding:10px;margin-top:8px;display:flex;justify-content:space-between;align-items:center}
+.symgrid{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
+.symchk{display:flex;align-items:center;gap:4px;background:#1e293b;border:1px solid #334155;border-radius:6px;padding:5px 8px;font-size:12px}
+.symchk input{width:auto;padding:0;margin:0}
+.scannerbtns{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
 </style></head><body>
 <header>
   <div><h1>SMC Bot <span class="muted">Thissdax-style</span></h1></div>
   <div style="display:flex;gap:6px;align-items:center">
+    <span id="scstatus" class="badge">SCANNER ...</span>
     <span id="mstatus" class="badge">...</span>
     <span id="rstatus" class="badge">RISK OK</span>
     <span class="badge">PAPER</span>
@@ -52,6 +60,29 @@ th{color:#64748b;font-weight:500;font-size:10px}
 <div class="muted" style="padding:0 14px 6px" id="lastcandle"></div>
 
 <div class="panel" style="border-top:1px solid #1e293b">
+  <h2>Auto-Scanner Settings</h2>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+    <button id="scToggleBtn" class="on" onclick="toggleScanner()">Scanner: ON</button>
+    <label class="muted" style="display:flex;align-items:center;gap:6px">Interval
+      <select id="scanIntervalInput">
+        <option value="30">30 seconds</option>
+        <option value="60">1 minute</option>
+        <option value="120" selected>2 minutes</option>
+        <option value="300">5 minutes</option>
+        <option value="600">10 minutes</option>
+      </select>
+    </label>
+  </div>
+  <div class="muted" style="margin-top:6px">Symbols to scan automatically:</div>
+  <div class="symgrid" id="symChecks"></div>
+  <div class="scannerbtns">
+    <button class="small" onclick="saveScanner(false)">Save Scanner Settings</button>
+    <button class="small" onclick="scanNow()">Scan Now</button>
+  </div>
+  <div id="scannerSummary" class="muted" style="margin-top:6px"></div>
+</div>
+
+<div class="panel">
   <h2>Account Funding & Risk Management</h2>
   <div class="grid2">
     <label class="muted">Funded Balance ($)
@@ -103,6 +134,7 @@ th{color:#64748b;font-weight:500;font-size:10px}
 
 <script>
 let chart,series,symbol="XAUUSD",tf="1h",zones=[],chartFit=false,loading=false,lastAnalysis=null;
+let cfgSymbols=[], scannerEnabled=true, scannerSymbols=[];
 
 function fmtPrice(v, sym){
   if(v===null||v===undefined||isNaN(Number(v))) return '-';
@@ -112,13 +144,69 @@ function fmtPrice(v, sym){
   return n.toFixed(5);
 }
 
+function renderScannerUI(){
+  const btn=document.getElementById('scToggleBtn');
+  if(btn){
+    btn.textContent=scannerEnabled?'Scanner: ON':'Scanner: OFF';
+    btn.className=scannerEnabled?'on':'offbtn';
+  }
+  const box=document.getElementById('symChecks');
+  if(box){
+    box.innerHTML=cfgSymbols.map(s=>{
+      const checked=scannerSymbols.includes(s)?'checked':'';
+      return '<label class="symchk"><input type="checkbox" value="'+s+'" '+checked+' onchange="onSymCheck()"> '+s+'</label>';
+    }).join('');
+  }
+}
+
+function onSymCheck(){
+  const box=document.getElementById('symChecks');
+  if(!box)return;
+  const picked=[];
+  box.querySelectorAll('input[type=checkbox]:checked').forEach(cb=>picked.push(cb.value));
+  scannerSymbols=picked;
+}
+
+function applyScannerState(st){
+  if(!st)return;
+  if(typeof st.scanner_enabled==='boolean') scannerEnabled=st.scanner_enabled;
+  if(Array.isArray(st.scanner_symbols)) scannerSymbols=st.scanner_symbols.slice();
+  if(st.scan_interval_sec){
+    const sel=document.getElementById('scanIntervalInput');
+    if(sel){
+      const val=String(st.scan_interval_sec);
+      if([...sel.options].some(o=>o.value===val)) sel.value=val;
+      else {
+        const opt=document.createElement('option');
+        opt.value=val; opt.textContent=st.scan_interval_sec+'s';
+        sel.appendChild(opt); sel.value=val;
+      }
+    }
+  }
+  renderScannerUI();
+  const badge=document.getElementById('scstatus');
+  if(badge){
+    badge.textContent=scannerEnabled?'SCANNER ON':'SCANNER OFF';
+    badge.className='badge '+(scannerEnabled?'open':'off');
+  }
+  const sum=document.getElementById('scannerSummary');
+  if(sum){
+    const last=st.last_scan_time?new Date(st.last_scan_time).toISOString().slice(5,16).replace('T',' ')+' UTC':'never';
+    sum.textContent='Last scan: '+last+' | '+(st.last_scan_summary||'—')+' | Symbols: '+(st.scanner_symbols||[]).join(', ');
+  }
+}
+
 fetch('/api/config').then(r=>r.json()).then(c=>{
   const s=document.getElementById('sym');
+  cfgSymbols=c.symbols.slice();
   c.symbols.forEach(x=>{const o=document.createElement('option');o.value=o.textContent=x;s.appendChild(o)});
   document.getElementById('fundInput').value=c.state.funded_amount;
   document.getElementById('riskInput').value=c.state.risk_pct;
   document.getElementById('dailyLossInput').value=c.state.max_daily_loss_pct;
   document.getElementById('maxPosInput').value=c.state.max_positions;
+  scannerEnabled=!!c.state.scanner_enabled;
+  scannerSymbols=(c.state.scanner_symbols&&c.state.scanner_symbols.length)?c.state.scanner_symbols.slice():cfgSymbols.slice();
+  applyScannerState(c.state);
   s.onchange=e=>{symbol=e.target.value;chartFit=false;refresh(true)};
   document.getElementById('tf').onchange=e=>{tf=e.target.value;chartFit=false;refresh(true)};
   initChart();refresh(true);
@@ -139,6 +227,38 @@ function initChart(){
 }
 
 function manualRefresh(){refresh(true)}
+
+async function toggleScanner(){
+  scannerEnabled=!scannerEnabled;
+  renderScannerUI();
+  await saveScanner(false);
+}
+
+async function saveScanner(scanNowFlag){
+  const msg=document.getElementById('msg');
+  const interval=Number(document.getElementById('scanIntervalInput').value)||120;
+  onSymCheck();
+  if(!scannerSymbols.length){scannerSymbols=cfgSymbols.slice();}
+  const body={enabled:scannerEnabled, interval_sec:interval, symbols:scannerSymbols, scan_now:!!scanNowFlag};
+  try{
+    const r=await fetch('/api/scanner',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const j=await r.json();
+    applyScannerState(j);
+    msg.textContent=scanNowFlag?'Scan triggered...':'Scanner settings saved';
+    await refresh(true);
+  }catch(e){msg.textContent='Error: '+e;}
+}
+
+async function scanNow(){
+  const msg=document.getElementById('msg');
+  msg.textContent='Triggering scan...';
+  try{
+    const r=await fetch('/api/scanner/trigger',{method:'POST'});
+    const j=await r.json();
+    msg.textContent=j.message||'Scan triggered';
+    setTimeout(()=>refresh(true),2000);
+  }catch(e){msg.textContent='Error: '+e;}
+}
 
 async function saveRisk(reset){
   const msg=document.getElementById('msg');
@@ -175,6 +295,8 @@ async function refresh(force=false){
     const ms=document.getElementById('mstatus');
     if(ms){ms.textContent=ohlc.market_open?'MARKET OPEN':'CLOSED (WEEKEND)';ms.className='badge '+(ohlc.market_open?'open':'closed');}
     document.getElementById('lastcandle').textContent=ohlc.last_time?('Last candle: '+ohlc.last_time):'';
+
+    applyScannerState(pos);
 
     const r=analysis.risk||pos.risk||{};
     const rs=document.getElementById('rstatus');
