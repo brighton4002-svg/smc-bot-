@@ -2,7 +2,7 @@ import os
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["OMP_NUM_THREADS"] = "1"
 
-import asyncio, json, threading, uuid, time
+import asyncio, json, threading, uuid, time, math
 from datetime import datetime
 from pathlib import Path
 from fastapi import FastAPI
@@ -30,6 +30,10 @@ TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
 CMB_KEY = os.environ.get("CALLMEBOT_API_KEY", "")
 CMB_PHONE = os.environ.get("CALLMEBOT_PHONE", "")
+TMB_API_KEY = os.environ.get("TEXTMEBOT_API_KEY", "L8e7gHd9DdUN")
+TMB_RECIPIENT = os.environ.get("TEXTMEBOT_RECIPIENT", "+233557256903")
+
+LAST_ALERT = {}
 
 def today_str():
     return datetime.utcnow().strftime("%Y-%m-%d")
@@ -56,6 +60,17 @@ STATE = {
 }
 
 def send_alert(text):
+    if TMB_API_KEY and TMB_RECIPIENT:
+        try:
+            r = requests.get(
+                "https://api.textmebot.com/send.php",
+                params={"recipient": TMB_RECIPIENT, "apikey": TMB_API_KEY, "text": text, "json": "yes"},
+                timeout=12,
+            )
+            if r.status_code == 200:
+                return True
+        except Exception:
+            pass
     if CMB_KEY and CMB_PHONE:
         try:
             r = requests.get(
@@ -69,25 +84,24 @@ def send_alert(text):
             pass
     if TG_TOKEN and TG_CHAT:
         try:
-            r = requests.post(
-                f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                data={"chat_id": TG_CHAT, "text": text},
-                timeout=10,
-            )
+            r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", data={"chat_id": TG_CHAT, "text": text}, timeout=10)
             return r.ok
         except Exception:
             pass
     return False
 
+def send_signal_alert(sym, msg):
+    now = time.time()
+    if now - LAST_ALERT.get(sym, 0) < 1800:
+        return
+    LAST_ALERT[sym] = now
+    send_alert(msg)
+
 def _load_state():
     data = None
     if UPSTASH_URL and UPSTASH_TOKEN:
         try:
-            r = requests.get(
-                f"{UPSTASH_URL}/get/smc_state",
-                headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-                timeout=8,
-            )
+            r = requests.get(f"{UPSTASH_URL}/get/smc_state", headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"}, timeout=8)
             val = r.json().get("result")
             if val:
                 data = json.loads(val) if isinstance(val, str) else val
@@ -102,12 +116,10 @@ def _load_state():
         for k in STATE.keys():
             if k in data:
                 STATE[k] = data[k]
-    if not isinstance(STATE.get("scanner_symbols"), list):
+    if not isinstance(STATE.get("scanner_symbols"), list) or not STATE["scanner_symbols"]:
         STATE["scanner_symbols"] = list(SYMBOLS)
     else:
-        STATE["scanner_symbols"] = [s for s in STATE["scanner_symbols"] if s in SYMBOLS]
-        if not STATE["scanner_symbols"]:
-            STATE["scanner_symbols"] = list(SYMBOLS)
+        STATE["scanner_symbols"] = [s for s in STATE["scanner_symbols"] if s in SYMBOLS] or list(SYMBOLS)
     try:
         STATE["scan_interval_sec"] = max(30, min(int(STATE.get("scan_interval_sec", 120)), 3600))
     except Exception:
@@ -129,12 +141,7 @@ def _save_state_unlocked():
         pass
     if UPSTASH_URL and UPSTASH_TOKEN:
         try:
-            requests.post(
-                f"{UPSTASH_URL}/set/smc_state",
-                data=json.dumps(STATE, default=str),
-                headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-                timeout=8,
-            )
+            requests.post(f"{UPSTASH_URL}/set/smc_state", data=json.dumps(STATE, default=str), headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"}, timeout=8)
         except Exception:
             pass
 
@@ -168,9 +175,8 @@ def _yahoo(sym, tf, limit):
     if not ts:
         return pd.DataFrame()
     df = pd.DataFrame({
-        "open": q.get("open"), "high": q.get("high"),
-        "low": q.get("low"), "close": q.get("close"),
-        "volume": q.get("volume") or [0] * len(ts),
+        "open": q.get("open"), "high": q.get("high"), "low": q.get("low"),
+        "close": q.get("close"), "volume": q.get("volume") or [0] * len(ts),
     }, index=pd.to_datetime(ts, unit="s", utc=True).tz_localize(None))
     return df.dropna(subset=["open", "high", "low", "close"]).tail(limit)
 
@@ -178,11 +184,7 @@ def _binance(sym, tf, limit):
     if sym != "BTCUSD":
         return pd.DataFrame()
     m = {"5m":"5m","15m":"15m","1h":"1h","4h":"4h","1d":"1d","1w":"1w"}
-    r = requests.get(
-        "https://api.binance.com/api/v3/klines",
-        params={"symbol":"BTCUSDT","interval":m.get(tf,"1h"),"limit":limit},
-        timeout=15,
-    )
+    r = requests.get("https://api.binance.com/api/v3/klines", params={"symbol":"BTCUSDT","interval":m.get(tf,"1h"),"limit":limit}, timeout=15)
     arr = r.json()
     if not isinstance(arr, list) or not arr:
         return pd.DataFrame()
@@ -202,9 +204,7 @@ def ohlc(sym, tf, limit=300, force=False):
     if tf == "4h":
         base = ohlc(sym, "1h", 1000, force=force)
         if not base.empty:
-            df = base.resample("4h").agg({
-                "open":"first","high":"max","low":"min","close":"last","volume":"sum"
-            }).dropna().tail(limit)
+            df = base.resample("4h").agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna().tail(limit)
     else:
         try:
             df = _yahoo(sym, tf, limit)
@@ -261,16 +261,12 @@ def adx(df, period=14):
     minus_dm = pd.Series(0.0, index=df.index)
     plus_dm[(up > down) & (up > 0)] = up[(up > down) & (up > 0)]
     minus_dm[(down > up) & (down > 0)] = down[(down > up) & (down > 0)]
-    tr1 = high - low
-    tr2 = (high - close.shift()).abs()
-    tr3 = (low - close.shift()).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
     atr_s = tr.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
     plus_di = 100 * (plus_dm.ewm(alpha=1/period, min_periods=period, adjust=False).mean() / atr_s)
     minus_di = 100 * (minus_dm.ewm(alpha=1/period, min_periods=period, adjust=False).mean() / atr_s)
     dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, 1e-9)
-    adx_s = dx.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
-    val = adx_s.iloc[-1]
+    val = dx.ewm(alpha=1/period, min_periods=period, adjust=False).mean().iloc[-1]
     return round(float(val), 2) if not pd.isna(val) else 0.0
 
 def contract_value(sym, price):
@@ -300,22 +296,11 @@ def analyse(df):
     if lows and any(ll[i] < lows[-1][1] and cc[i] > lows[-1][1] for i in range(max(0, len(df) - 3), len(df))):
         sweeps.append("buy_sweep")
     fvg = sum(1 for i in range(1, len(df) - 1) if hh[i - 1] < ll[i + 1] or ll[i - 1] > hh[i + 1])
-    return {
-        "trend": trend,
-        "zones": {"pd": pd_, "high": hi, "low": lo},
-        "sweeps": sweeps,
-        "fvg": fvg,
-        "atr": atr(df),
-        "adx": adx(df),
-        "swing_high": highs[-1][1] if highs else hi,
-        "swing_low": lows[-1][1] if lows else lo,
-    }
+    return {"trend": trend, "zones": {"pd": pd_, "high": hi, "low": lo}, "sweeps": sweeps, "fvg": fvg,
+            "atr": atr(df), "adx": adx(df), "swing_high": highs[-1][1] if highs else hi, "swing_low": lows[-1][1] if lows else lo}
 
 def build_ctx(symbol, force=False):
-    out = {}
-    for tf in ["1w","1d","4h","1h","15m","5m"]:
-        out[tf] = analyse(ohlc(symbol, tf, force=force))
-    return out
+    return {tf: analyse(ohlc(symbol, tf, force=force)) for tf in ["1w","1d","4h","1h","15m","5m"]}
 
 def range_info_from_ctx(ctx):
     adx_1h = float(ctx.get("1h", {}).get("adx", 0.0))
@@ -323,15 +308,8 @@ def range_info_from_ctx(ctx):
     enabled = bool(STATE.get("range_filter_enabled", True))
     threshold = float(STATE.get("adx_threshold", 20.0))
     is_ranging = adx_1h < threshold
-    blocked = enabled and is_ranging
-    return {
-        "enabled": enabled,
-        "threshold": threshold,
-        "adx_1h": adx_1h,
-        "adx_15m": adx_15m,
-        "is_ranging": is_ranging,
-        "blocked": blocked,
-    }
+    return {"enabled": enabled, "threshold": threshold, "adx_1h": adx_1h, "adx_15m": adx_15m,
+            "is_ranging": is_ranging, "blocked": enabled and is_ranging}
 
 def score(ctx):
     pts, reasons = 0, []
@@ -346,10 +324,8 @@ def score(ctx):
         pts += 1; reasons.append("15m FVG")
     if ctx["5m"]["trend"] in ("bullish","bearish"):
         pts += 1; reasons.append(f"5m trend: {ctx['5m']['trend']}")
-
     bull_votes = sum(1 for tf in ctx if ctx[tf]["trend"] == "bullish")
     bear_votes = sum(1 for tf in ctx if ctx[tf]["trend"] == "bearish")
-
     if pts >= 5 and bull_votes > bear_votes:
         bias = "STRONG BULLISH"
     elif pts >= 5 and bear_votes > bull_votes:
@@ -364,36 +340,21 @@ def score(ctx):
         bias = "WEAK BEARISH (WAIT)"
     else:
         bias = "NEUTRAL / RANGING"
-
     confidence = int(min(95, max(15, pts * 15 + abs(bull_votes - bear_votes) * 5)))
     direction = "bullish" if bull_votes >= bear_votes else "bearish"
     prediction = f"Bias: {bias}. Watching for {direction} continuation confirmation on 5m/15m."
     if pts >= 4:
         prediction = f"{bias}: setup valid ({pts}/6). Execute {direction.upper()} if price holds structure."
-
     rf = range_info_from_ctx(ctx)
     raw_tradeable = pts >= 4
     tradeable = raw_tradeable and not rf["blocked"]
-
     if rf["blocked"]:
         bias = "RANGING / CHOP (Filtered)"
-        prediction = f"Range filter active: ADX(1h) {rf['adx_1h']:.2f} < {rf['threshold']:.1f}. Waiting for trend expansion (score {pts}/6)."
+        prediction = f"Range filter active: ADX(1h) {rf['adx_1h']:.2f} < {rf['threshold']:.1f}."
         reasons.append(f"Range filter: ADX(1h) {rf['adx_1h']:.2f} < {rf['threshold']:.1f}")
-
-    return {
-        "score": pts,
-        "reasons": reasons,
-        "tradeable": tradeable,
-        "raw_tradeable": raw_tradeable,
-        "threshold": 4,
-        "bias": bias,
-        "confidence": confidence,
-        "prediction": prediction,
-        "direction": direction,
-        "range_blocked": rf["blocked"],
-        "adx_1h": rf["adx_1h"],
-        "adx_15m": rf["adx_15m"],
-    }
+    return {"score": pts, "reasons": reasons, "tradeable": tradeable, "raw_tradeable": raw_tradeable,
+            "threshold": 4, "bias": bias, "confidence": confidence, "prediction": prediction,
+            "direction": direction, "range_blocked": rf["blocked"], "adx_1h": rf["adx_1h"], "adx_15m": rf["adx_15m"]}
 
 def latest(symbol, force=False):
     df = ohlc(symbol, "5m", 2, force=force)
@@ -414,7 +375,6 @@ def compute_trade_plan(symbol, side, ctx=None, price=None, df15=None, force=Fals
     sw_hi = ctx["15m"].get("swing_high") or price + atr15
     sw_lo = ctx["15m"].get("swing_low") or price - atr15
     rr = 2.0
-
     if side == "long":
         struct_sl = min(sw_lo, price - 1.2 * atr15)
         sl = min(price - 0.5 * atr15, struct_sl)
@@ -427,27 +387,16 @@ def compute_trade_plan(symbol, side, ctx=None, price=None, df15=None, force=Fals
         risk_dist = max(sl - price, atr15 * 0.5)
         sl = price + risk_dist
         tp = price - risk_dist * rr
-
     risk_pct = STATE.get("risk_pct", 1.0)
     risk_usd = STATE["equity"] * (risk_pct / 100.0)
     val_per_unit = contract_value(symbol, price)
     sl_dist = abs(price - sl)
     raw_lot = risk_usd / (sl_dist * val_per_unit) if sl_dist > 0 else 0.01
-    lot = round(max(0.01, min(raw_lot, 5.0)), 2)
+    lot = math.floor(max(0.01, min(raw_lot, 5.0)) * 100) / 100.0
+    lot = max(0.01, round(lot, 2))
     actual_risk = round(sl_dist * val_per_unit * lot, 2)
-
-    return {
-        "symbol": symbol,
-        "side": side,
-        "entry": round(price, 5),
-        "sl": round(sl, 5),
-        "tp": round(tp, 5),
-        "rr": rr,
-        "lot": lot,
-        "risk_usd": actual_risk,
-        "risk_pct": risk_pct,
-        "atr": round(atr15, 5),
-    }
+    return {"symbol": symbol, "side": side, "entry": round(price, 5), "sl": round(sl, 5), "tp": round(tp, 5),
+            "rr": rr, "lot": lot, "risk_usd": actual_risk, "risk_pct": risk_pct, "atr": round(atr15, 5)}
 
 def calc_pnl(pos, exit_price):
     d = 1 if pos["side"] == "long" else -1
@@ -473,16 +422,10 @@ def compute_risk_status(floating_pnl=None):
     total_day = round(STATE["daily_pnl"] + floating_pnl, 2)
     limit = abs(STATE["day_start_equity"] * (STATE["max_daily_loss_pct"] / 100.0))
     halted = total_day <= -limit and limit > 0
-    return {
-        "halted": halted,
-        "daily_pnl": round(STATE["daily_pnl"], 2),
-        "floating_pnl": floating_pnl,
-        "total_day_pnl": total_day,
-        "daily_loss_limit": round(limit, 2),
-        "risk_per_trade_usd": round(STATE["equity"] * (STATE["risk_pct"] / 100.0), 2),
-        "open_count": len(STATE["positions"]),
-        "max_positions": STATE["max_positions"],
-    }
+    return {"halted": halted, "daily_pnl": round(STATE["daily_pnl"], 2), "floating_pnl": floating_pnl,
+            "total_day_pnl": total_day, "daily_loss_limit": round(limit, 2),
+            "risk_per_trade_usd": round(STATE["equity"] * (STATE["risk_pct"] / 100.0), 2),
+            "open_count": len(STATE["positions"]), "max_positions": STATE["max_positions"]}
 
 def risk_status(force=False, floating_pnl=None):
     if floating_pnl is None:
@@ -492,14 +435,12 @@ def risk_status(force=False, floating_pnl=None):
 def open_paper_trade(symbol, side, lot=None, reason="manual", plan=None):
     rs = risk_status(force=False)
     if rs["halted"]:
-        return {"error": f"Trading halted: daily loss limit reached (Total day ${rs['total_day_pnl']:.2f}, limit ${rs['daily_loss_limit']:.2f})"}
-
+        return {"error": f"Trading halted: daily loss limit reached"}
     with LOCK:
         if any(p["symbol"] == symbol for p in STATE["positions"]):
             return {"error": f"Already have an open {symbol} position"}
         if len(STATE["positions"]) >= STATE["max_positions"]:
             return {"error": f"Max open positions ({STATE['max_positions']}) reached"}
-
     ctx = build_ctx(symbol, force=True)
     if plan is None:
         plan = compute_trade_plan(symbol, side, ctx=ctx, force=True)
@@ -509,33 +450,38 @@ def open_paper_trade(symbol, side, lot=None, reason="manual", plan=None):
         plan["lot"] = round(lot, 2)
         val_per_unit = contract_value(symbol, plan["entry"])
         plan["risk_usd"] = round(abs(plan["entry"] - plan["sl"]) * val_per_unit * plan["lot"], 2)
-
-    pos = {
-        "id": str(uuid.uuid4())[:8],
-        "symbol": symbol,
-        "side": side,
-        "lot": plan["lot"],
-        "entry": plan["entry"],
-        "sl": plan["sl"],
-        "tp": plan["tp"],
-        "rr": plan["rr"],
-        "risk_usd": plan["risk_usd"],
-        "pnl": None,
-        "time": datetime.utcnow().isoformat(),
-        "reason": reason,
-    }
+    pos = {"id": str(uuid.uuid4())[:8], "symbol": symbol, "side": side, "lot": plan["lot"],
+           "entry": plan["entry"], "sl": plan["sl"], "tp": plan["tp"], "rr": plan["rr"],
+           "risk_usd": plan["risk_usd"], "pnl": None, "time": datetime.utcnow().isoformat(), "reason": reason}
     with LOCK:
         if any(p["symbol"] == symbol for p in STATE["positions"]):
             return {"error": f"Already have an open {symbol} position"}
         if len(STATE["positions"]) >= STATE["max_positions"]:
             return {"error": f"Max open positions ({STATE['max_positions']}) reached"}
         STATE["positions"].append(pos)
-        STATE["signals"].append({
-            "time": pos["time"], "symbol": symbol, "side": side,
-            "score": 0, "reasons": [reason],
-        })
+        STATE["signals"].append({"time": pos["time"], "symbol": symbol, "side": side, "score": 0, "reasons": [reason]})
         _save_state_unlocked()
     send_alert(f"Opened {side.upper()} {symbol} | Lot {pos['lot']} | Entry {pos['entry']} | SL {pos['sl']} | TP {pos['tp']} | Risk ${pos['risk_usd']}")
+    return pos
+
+def close_paper_trade_at(pid, exit_price, force=False):
+    with LOCK:
+        pos = next((p for p in STATE["positions"] if p["id"] == pid), None)
+    if not pos:
+        return None
+    pnl = calc_pnl(pos, exit_price)
+    with LOCK:
+        if pos not in STATE["positions"]:
+            return None
+        pos["pnl"] = pnl
+        pos["exit"] = exit_price
+        pos["close_time"] = datetime.utcnow().isoformat()
+        STATE["equity"] = round(STATE["equity"] + pnl, 2)
+        STATE["daily_pnl"] = round(STATE["daily_pnl"] + pnl, 2)
+        STATE["positions"].remove(pos)
+        STATE["closed"].append(pos)
+        _save_state_unlocked()
+    send_alert(f"Closed {pos['symbol']} {pos['side']} @ {exit_price:.2f} | PnL: ${pnl:.2f}")
     return pos
 
 def close_paper_trade(pid, force=False):
@@ -544,35 +490,35 @@ def close_paper_trade(pid, force=False):
     if not pos:
         return None
     px = latest(pos["symbol"], force=force) or pos["entry"]
-    pnl = calc_pnl(pos, px)
-    with LOCK:
-        if pos not in STATE["positions"]:
-            return None
-        pos["pnl"] = pnl
-        pos["exit"] = px
-        pos["close_time"] = datetime.utcnow().isoformat()
-        STATE["equity"] = round(STATE["equity"] + pnl, 2)
-        STATE["daily_pnl"] = round(STATE["daily_pnl"] + pnl, 2)
-        STATE["positions"].remove(pos)
-        STATE["closed"].append(pos)
-        _save_state_unlocked()
-    send_alert(f"Closed {pos['symbol']} {pos['side']} @ {px:.2f} | PnL: ${pnl:.2f} | Equity: ${STATE['equity']:.2f}")
-    return pos
+    return close_paper_trade_at(pid, px, force=force)
 
 def manage_open_positions():
     with LOCK:
         open_list = list(STATE["positions"])
     for pos in open_list:
-        px = latest(pos["symbol"], force=False)
-        if px is None:
+        df = ohlc(pos["symbol"], "5m", 200, force=False)
+        if df is None or df.empty:
             continue
-        hit = False
-        if pos["side"] == "long" and (px <= pos["sl"] or px >= pos["tp"]):
-            hit = True
-        if pos["side"] == "short" and (px >= pos["sl"] or px <= pos["tp"]):
-            hit = True
-        if hit:
-            close_paper_trade(pos["id"], force=False)
+        try:
+            opened_at = pd.to_datetime(pos["time"])
+            recent = df[df.index >= opened_at]
+        except Exception:
+            recent = df.tail(3)
+        if recent.empty:
+            recent = df.tail(2)
+        hit = None
+        if pos["side"] == "long":
+            if recent["low"].min() <= pos["sl"]:
+                hit = pos["sl"]
+            elif recent["high"].max() >= pos["tp"]:
+                hit = pos["tp"]
+        else:
+            if recent["high"].max() >= pos["sl"]:
+                hit = pos["sl"]
+            elif recent["low"].min() <= pos["tp"]:
+                hit = pos["tp"]
+        if hit is not None:
+            close_paper_trade_at(pos["id"], hit)
 
 def run_auto_scan():
     opened = []
@@ -584,7 +530,6 @@ def run_auto_scan():
         return [], "Halted: daily loss limit reached"
     if rs["open_count"] >= rs["max_positions"]:
         return [], f"Max positions reached ({rs['open_count']}/{rs['max_positions']})"
-
     for sym in symbols_to_scan:
         try:
             with LOCK:
@@ -595,6 +540,8 @@ def run_auto_scan():
             checked += 1
             ctx = build_ctx(sym, force=False)
             sig = score(ctx)
+            if sig["score"] >= 4:
+                send_signal_alert(sym, f"📊 SIGNAL: {sym} | Score {sig['score']}/6 | Bias: {sig['bias']} | ADX1h: {sig['adx_1h']} | {'RANGE FILTER' if sig['range_blocked'] else 'TRADEABLE'}")
             if sig.get("range_blocked"):
                 ranging_skipped += 1
                 continue
@@ -607,21 +554,16 @@ def run_auto_scan():
             plan = compute_trade_plan(sym, side, ctx=ctx, force=False)
             if not plan:
                 continue
-            res = open_paper_trade(
-                sym, side,
-                reason=f"Auto {sig['score']}/6: {sig['bias']} | " + "; ".join(sig["reasons"]),
-                plan=plan,
-            )
+            res = open_paper_trade(sym, side, reason=f"Auto {sig['score']}/6: {sig['bias']} | " + "; ".join(sig["reasons"]), plan=plan)
             if isinstance(res, dict) and res.get("id"):
                 opened.append(f"{sym} {side}")
             time.sleep(0.5)
         except Exception as e:
             print("scan sym err:", sym, e)
-
     if opened:
         summary = "Opened: " + ", ".join(opened)
     elif ranging_skipped:
-        summary = f"Scanned {checked} symbol(s); {ranging_skipped} skipped by Range Filter (ADX < {STATE.get('adx_threshold', 20)})"
+        summary = f"Scanned {checked} symbol(s); {ranging_skipped} skipped by Range Filter"
     else:
         summary = f"Scanned {checked} symbol(s), no 4/6 setup"
     return opened, summary
@@ -643,7 +585,6 @@ async def scan():
                     _save_state_unlocked()
         except Exception as e:
             print("scan err:", e)
-
         interval = max(30, min(int(STATE.get("scan_interval_sec", 120)), 3600))
         waited = 0
         while waited < interval:
@@ -656,6 +597,7 @@ async def scan():
 @app.on_event("startup")
 async def startup():
     asyncio.create_task(scan())
+    send_alert(f"🤖 Cloud SMC Bot Started | Equity: ${STATE['equity']:.2f}")
 
 class OrderReq(BaseModel):
     symbol: str
@@ -683,26 +625,13 @@ class PlanReq(BaseModel):
 
 @app.get("/api/config")
 def cfg():
-    return {
-        "symbols": SYMBOLS,
-        "mode": "paper",
-        "threshold": 4,
-        "state": {
-            "equity": STATE["equity"],
-            "funded_amount": STATE["funded_amount"],
-            "risk_pct": STATE["risk_pct"],
-            "max_daily_loss_pct": STATE["max_daily_loss_pct"],
-            "max_positions": STATE["max_positions"],
-            "scanner_enabled": STATE["scanner_enabled"],
-            "scan_interval_sec": STATE["scan_interval_sec"],
-            "scanner_symbols": STATE["scanner_symbols"],
-            "range_filter_enabled": STATE["range_filter_enabled"],
-            "adx_threshold": STATE["adx_threshold"],
-            "last_scan_time": STATE["last_scan_time"],
-            "last_scan_summary": STATE["last_scan_summary"],
-            "risk": risk_status(force=False),
-        },
-    }
+    return {"symbols": SYMBOLS, "mode": "paper", "threshold": 4, "state": {
+        "equity": STATE["equity"], "funded_amount": STATE["funded_amount"], "risk_pct": STATE["risk_pct"],
+        "max_daily_loss_pct": STATE["max_daily_loss_pct"], "max_positions": STATE["max_positions"],
+        "scanner_enabled": STATE["scanner_enabled"], "scan_interval_sec": STATE["scan_interval_sec"],
+        "scanner_symbols": STATE["scanner_symbols"], "range_filter_enabled": STATE["range_filter_enabled"],
+        "adx_threshold": STATE["adx_threshold"], "last_scan_time": STATE["last_scan_time"],
+        "last_scan_summary": STATE["last_scan_summary"], "risk": compute_risk_status(0.0)}}
 
 @app.post("/api/risk")
 def update_risk(req: RiskReq):
@@ -723,7 +652,7 @@ def update_risk(req: RiskReq):
         if req.max_positions is not None:
             STATE["max_positions"] = max(1, min(int(req.max_positions), 10))
         _save_state_unlocked()
-    return {"ok": True, "state": STATE, "risk": risk_status(force=False)}
+    return {"ok": True, "state": STATE, "risk": compute_risk_status(0.0)}
 
 @app.post("/api/scanner")
 def update_scanner(req: ScannerReq):
@@ -742,16 +671,9 @@ def update_scanner(req: ScannerReq):
         _save_state_unlocked()
     if req.scan_now:
         SCAN_WAKE.set()
-    return {
-        "ok": True,
-        "scanner_enabled": STATE["scanner_enabled"],
-        "scan_interval_sec": STATE["scan_interval_sec"],
-        "scanner_symbols": STATE["scanner_symbols"],
-        "range_filter_enabled": STATE["range_filter_enabled"],
-        "adx_threshold": STATE["adx_threshold"],
-        "last_scan_time": STATE["last_scan_time"],
-        "last_scan_summary": STATE["last_scan_summary"],
-    }
+    return {"ok": True, "scanner_enabled": STATE["scanner_enabled"], "scan_interval_sec": STATE["scan_interval_sec"],
+            "scanner_symbols": STATE["scanner_symbols"], "range_filter_enabled": STATE["range_filter_enabled"],
+            "adx_threshold": STATE["adx_threshold"], "last_scan_time": STATE["last_scan_time"], "last_scan_summary": STATE["last_scan_summary"]}
 
 @app.post("/api/scanner/trigger")
 def trigger_scan():
@@ -772,18 +694,11 @@ def get_plan(req: PlanReq):
 def get_ohlc(symbol: str, tf: str, force: int = 0):
     df = ohlc(symbol, tf, force=bool(force))
     if df is None or df.empty:
-        return {"time":[],"open":[],"high":[],"low":[],"close":[],
-                "market_open":is_market_open(symbol),"last_time":"no data"}
+        return {"time":[],"open":[],"high":[],"low":[],"close":[],"market_open":is_market_open(symbol),"last_time":"no data"}
     last_t = df.index[-1].strftime("%Y-%m-%d %H:%M UTC")
-    return {
-        "time": [int(t.timestamp()) for t in df.index],
-        "open": df["open"].round(5).tolist(),
-        "high": df["high"].round(5).tolist(),
-        "low": df["low"].round(5).tolist(),
-        "close": df["close"].round(5).tolist(),
-        "market_open": is_market_open(symbol),
-        "last_time": last_t,
-    }
+    return {"time": [int(t.timestamp()) for t in df.index], "open": df["open"].round(5).tolist(),
+            "high": df["high"].round(5).tolist(), "low": df["low"].round(5).tolist(),
+            "close": df["close"].round(5).tolist(), "market_open": is_market_open(symbol), "last_time": last_t}
 
 @app.get("/api/analysis/{symbol}")
 def get_analysis(symbol: str, force: int = 0):
@@ -795,18 +710,12 @@ def get_analysis(symbol: str, force: int = 0):
     df15 = ohlc(symbol, "15m", 100, force=f)
     plan_long = compute_trade_plan(symbol, "long", ctx=ctx, price=px, df15=df15, force=f)
     plan_short = compute_trade_plan(symbol, "short", ctx=ctx, price=px, df15=df15, force=f)
-    return {
-        "symbol": symbol,
-        "signal": sig,
-        "range_info": rf,
-        "plan_long": plan_long,
-        "plan_short": plan_short,
-        "risk": risk_status(force=f),
-        "context": {tf: {"trend":ctx[tf]["trend"],"zones":ctx[tf]["zones"],"sweeps":ctx[tf]["sweeps"],"adx":ctx[tf]["adx"]} for tf in ctx},
-    }
+    return {"symbol": symbol, "signal": sig, "range_info": rf, "plan_long": plan_long, "plan_short": plan_short,
+            "risk": compute_risk_status(0.0), "context": {tf: {"trend":ctx[tf]["trend"],"zones":ctx[tf]["zones"],"sweeps":ctx[tf]["sweeps"],"adx":ctx[tf]["adx"]} for tf in ctx}}
 
 @app.get("/api/positions")
 def get_pos(force: int = 0):
+    manage_open_positions()
     f = bool(force)
     with LOCK:
         snap = json.loads(json.dumps(STATE, default=str))
@@ -850,13 +759,13 @@ def close_all():
         if res:
             closed_results.append(res)
     total_pnl = round(sum(r.get("pnl", 0) for r in closed_results), 2)
-    return {"ok": True, "closed": len(closed_results), "pnl": total_pnl, "risk": risk_status(force=True)}
+    return {"ok": True, "closed": len(closed_results), "pnl": total_pnl, "risk": compute_risk_status(0.0)}
 
 @app.get("/api/alert/test")
 @app.get("/api/telegram/test")
 def tg_test():
-    ok = send_alert("Test alert from SMC Bot ✅")
-    return {"ok": ok, "configured": bool((CMB_KEY and CMB_PHONE) or (TG_TOKEN and TG_CHAT))}
+    ok = send_alert("Test alert from Cloud SMC Bot ✅")
+    return {"ok": ok, "configured": bool(TMB_API_KEY and TMB_RECIPIENT)}
 
 @app.get("/")
 def root():
