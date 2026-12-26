@@ -1,4 +1,4 @@
-import os
+   import os
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["OMP_NUM_THREADS"] = "1"
 
@@ -24,6 +24,9 @@ STATE_FILE = Path(__file__).parent / "state.json"
 LOCK = threading.Lock()
 SCAN_WAKE = threading.Event()
 
+COOLDOWN_MIN = 120
+COOLDOWN_BTC_MIN = 180
+
 UPSTASH_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
 UPSTASH_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -46,7 +49,7 @@ STATE = {
     "day_date": today_str(),
     "risk_pct": 1.0,
     "max_daily_loss_pct": 3.0,
-    "max_positions": 3,
+    "max_positions": 2,
     "positions": [],
     "closed": [],
     "signals": [],
@@ -132,6 +135,10 @@ def _load_state():
         STATE["adx_threshold"] = max(5.0, min(float(STATE.get("adx_threshold", 20.0)), 50.0))
     except Exception:
         STATE["adx_threshold"] = 20.0
+    try:
+        STATE["max_positions"] = max(1, min(int(STATE.get("max_positions", 2)), 2))
+    except Exception:
+        STATE["max_positions"] = 2
     check_daily_reset()
 
 def _save_state_unlocked():
@@ -432,15 +439,45 @@ def risk_status(force=False, floating_pnl=None):
         floating_pnl = unrealized_pnl(force=force)
     return compute_risk_status(floating_pnl)
 
+def cooldown_remaining(sym):
+    cm = COOLDOWN_BTC_MIN if "BTC" in sym else COOLDOWN_MIN
+    with LOCK:
+        closed = list(STATE.get("closed", []))
+    now = datetime.utcnow()
+    for c in reversed(closed):
+        if c.get("symbol") == sym:
+            ct = c.get("close_time")
+            if ct:
+                try:
+                    t = datetime.fromisoformat(ct)
+                    elapsed = (now - t).total_seconds() / 60.0
+                    if elapsed < cm:
+                        return round(cm - elapsed, 1)
+                except Exception:
+                    pass
+            break
+    return 0
+
+def correlated_block(symbol, side):
+    if symbol not in ("EURUSD", "GBPUSD"):
+        return False
+    with LOCK:
+        for p in STATE["positions"]:
+            if p["symbol"] in ("EURUSD","GBPUSD") and p["symbol"] != symbol and p["side"] == side:
+                return True
+    return False
+
 def open_paper_trade(symbol, side, lot=None, reason="manual", plan=None):
     rs = risk_status(force=False)
     if rs["halted"]:
-        return {"error": f"Trading halted: daily loss limit reached"}
+        return {"error": f"Trading halted: daily loss limit reached (Total day ${rs['total_day_pnl']:.2f}, limit ${rs['daily_loss_limit']:.2f})"}
     with LOCK:
         if any(p["symbol"] == symbol for p in STATE["positions"]):
             return {"error": f"Already have an open {symbol} position"}
         if len(STATE["positions"]) >= STATE["max_positions"]:
             return {"error": f"Max open positions ({STATE['max_positions']}) reached"}
+    if correlated_block(symbol, side):
+        return {"error": f"Blocked: {symbol} {side} correlates with existing open trade"}
     ctx = build_ctx(symbol, force=True)
     if plan is None:
         plan = compute_trade_plan(symbol, side, ctx=ctx, force=True)
@@ -523,11 +560,13 @@ def manage_open_positions():
 def run_auto_scan():
     opened = []
     ranging_skipped = 0
+    cooldown_skipped = 0
+    zone_skipped = 0
     checked = 0
     symbols_to_scan = [s for s in STATE.get("scanner_symbols", SYMBOLS) if s in SYMBOLS]
     rs = risk_status(force=False)
     if rs["halted"]:
-        return [], "Halted: daily loss limit reached"
+        return [], f"Halted: daily loss limit reached (${rs['total_day_pnl']:.2f}/${rs['daily_loss_limit']:.2f})"
     if rs["open_count"] >= rs["max_positions"]:
         return [], f"Max positions reached ({rs['open_count']}/{rs['max_positions']})"
     for sym in symbols_to_scan:
@@ -547,10 +586,24 @@ def run_auto_scan():
                 continue
             if not sig["tradeable"]:
                 continue
+            cd = cooldown_remaining(sym)
+            if cd > 0:
+                cooldown_skipped += 1
+                continue
             trend = ctx["5m"]["trend"]
             if trend not in ("bullish", "bearish"):
                 continue
             side = "long" if trend == "bullish" else "short"
+            zone_1h = ctx.get("1h", {}).get("zones", {}).get("pd", "neutral")
+            if side == "long" and zone_1h == "premium":
+                zone_skipped += 1
+                continue
+            if side == "short" and zone_1h == "discount":
+                zone_skipped += 1
+                continue
+            if correlated_block(sym, side):
+                zone_skipped += 1
+                continue
             plan = compute_trade_plan(sym, side, ctx=ctx, force=False)
             if not plan:
                 continue
@@ -563,9 +616,9 @@ def run_auto_scan():
     if opened:
         summary = "Opened: " + ", ".join(opened)
     elif ranging_skipped:
-        summary = f"Scanned {checked} symbol(s); {ranging_skipped} skipped by Range Filter"
+        summary = f"Scanned {checked}; {ranging_skipped} range-filtered, {cooldown_skipped} cooldown, {zone_skipped} zone/correlation skipped"
     else:
-        summary = f"Scanned {checked} symbol(s), no 4/6 setup"
+        summary = f"Scanned {checked}; no 4/6 setup ({cooldown_skipped} cooldown, {zone_skipped} zone/correlation skipped)"
     return opened, summary
 
 async def scan():
@@ -597,7 +650,7 @@ async def scan():
 @app.on_event("startup")
 async def startup():
     asyncio.create_task(scan())
-    send_alert(f"🤖 Cloud SMC Bot Started | Equity: ${STATE['equity']:.2f}")
+    send_alert(f"🤖 Cloud SMC Bot Started | Equity: ${STATE['equity']:.2f} | MaxPos: {STATE['max_positions']} | DailyLossCap: {STATE['max_daily_loss_pct']}%")
 
 class OrderReq(BaseModel):
     symbol: str
@@ -650,7 +703,7 @@ def update_risk(req: RiskReq):
         if req.max_daily_loss_pct is not None:
             STATE["max_daily_loss_pct"] = max(0.5, min(req.max_daily_loss_pct, 20.0))
         if req.max_positions is not None:
-            STATE["max_positions"] = max(1, min(int(req.max_positions), 10))
+            STATE["max_positions"] = max(1, min(int(req.max_positions), 2))
         _save_state_unlocked()
     return {"ok": True, "state": STATE, "risk": compute_risk_status(0.0)}
 
@@ -769,4 +822,4 @@ def tg_test():
 
 @app.get("/")
 def root():
-    return FileResponse(Path(__file__).parent / "index.html")
+    return FileResponse(Path(__file__).parent / "index.html") 
